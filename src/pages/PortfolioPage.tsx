@@ -1414,7 +1414,7 @@ function ContractPositionEditor({
   return (
     <div ref={overlayRef} className="fixed inset-0 z-[125]">
       <button type="button" aria-label="Close contract position editor" onClick={onClose} className="motion-backdrop absolute inset-0 bg-black/55" />
-      <section ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="contract-position-editor-title" className="motion-modal absolute inset-x-0 bottom-0 max-h-[96dvh] overflow-y-auto rounded-t-2xl p-3 shadow-2xl sm:inset-x-1/2 sm:top-1/2 sm:bottom-auto sm:max-h-[calc(100dvh-2rem)] sm:w-[680px] sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-xl sm:p-4" style={{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)' }}>
+      <section ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="contract-position-editor-title" className="motion-modal absolute inset-x-0 bottom-0 max-h-[96dvh] overflow-y-auto rounded-t-2xl p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] shadow-2xl sm:pb-4 sm:inset-x-1/2 sm:top-1/2 sm:bottom-auto sm:max-h-[calc(100dvh-2rem)] sm:w-[680px] sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-xl sm:p-4" style={{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)' }}>
         <div className="mb-3 flex items-start justify-between gap-3">
           <div>
             <h2 id="contract-position-editor-title" className="text-lg font-bold" style={{ color: 'var(--text)' }}>{position.ticker} {formatCurrency(position.strike)} Put</h2>

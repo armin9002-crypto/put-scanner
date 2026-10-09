@@ -999,7 +999,7 @@ export default function EtfPulsePage() {
 
   if (isPhone) {
     return (
-      <div data-refreshing={loading} className="motion-refresh-region mobile-route-page mobile-financial-table-route pulse-mobile-page min-h-[100dvh]" style={{ backgroundColor: 'var(--bg)' }}>
+      <div data-refreshing={loading} className={`motion-refresh-region mobile-route-page pulse-mobile-page${mobileVisual === 'list' ? ' mobile-financial-table-route' : ''}`} style={{ backgroundColor: 'var(--bg)' }}>
         <section className="pulse-mobile-read border-b px-3.5 py-3" style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface)' }}>
           <div className="mb-1 text-[10px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-dim)' }}>Market Read</div>
           {regime && posture ? <><div className="flex flex-wrap items-center gap-1.5"><MarketBadge label={regime.label} /><MarketBadge label={posture.label} tone="posture" /><MarketBadge label={regimePresentation(regime).confidenceLabel} tone="confidence" /></div><p className="mt-2 text-[10px]" style={{ color: 'var(--text-muted)' }}>{regimePresentation(regime).coverageLabel}</p><p className="mt-1 line-clamp-2 text-[12px] leading-5" style={{ color: 'var(--text-secondary)' }}>{regime.marketRead}</p><button type="button" onClick={() => setShowMarketRead(true)} className="pressable mt-1 inline-flex min-h-11 items-center text-[12px] font-semibold" style={{ color: 'var(--accent-light)' }}>Details</button></> : <div className="flex min-h-[64px] items-center gap-2 text-sm" style={{ color: 'var(--text-muted)' }}>{loading ? <><Loader2 className="h-4 w-4 animate-spin" /> Acquiring aggregate market data…</> : 'Market Read unavailable'}</div>}

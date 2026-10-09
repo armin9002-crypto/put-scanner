@@ -316,7 +316,7 @@ export default function PortfolioHistoricalExcelImportModal({ trades, markBasis,
           )}
         </div>
 
-        {mode === 'import' && result && summary && <footer className="flex flex-none flex-col gap-2 border-t px-4 py-3 sm:flex-row sm:items-center sm:justify-between md:px-5" style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface)' }}>
+        {mode === 'import' && result && summary && <footer className="flex flex-none flex-col gap-2 border-t px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:flex-row sm:items-center sm:justify-between md:px-5" style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface)' }}>
           <div className="flex items-start gap-2 text-[11px] leading-4" style={{ color: 'var(--text-muted)' }}><AlertTriangle className="mt-0.5 h-4 w-4 flex-none" style={{ color: 'var(--yellow)' }} /><span>This import is additive. Existing Portfolio/history will not be replaced. The backup step confirms download initiation, not physical saving by the operating system.</span></div>
           <button type="button" disabled={!accountReady || busy !== null || selectedRows.length === 0 || Boolean(receipt)} onClick={() => void commitImport()} className="button-primary pressable flex min-h-11 flex-none items-center justify-center gap-2 rounded-lg px-4 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40" style={{ backgroundColor: 'var(--accent)' }}>{busy === 'importing' ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}{receipt ? 'Import Verified' : busy === 'importing' ? 'Backing up and importing…' : `Download Safety Backup & Import ${selectedRows.length} Selected ${selectedRows.length === 1 ? 'Lot' : 'Lots'}`}</button>
         </footer>}

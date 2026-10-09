@@ -59,6 +59,14 @@
 }
 
 @media (max-width: 767px) {
+  .pulse-mobile-controls .mobile-segmented {
+    grid-auto-columns: auto;
+  }
+
+  .pulse-mobile-controls .mobile-segmented__item {
+    padding-inline: 0.5rem;
+  }
+
   :root[data-text-size="large"] .pulse-mobile-controls > .grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -72,6 +80,13 @@
 
 /* Unequal label lengths need unequal tracks on the narrowest phones. */
 @media (max-width: 359px) and (orientation: portrait) {
+  :root[data-text-size="medium"] .pulse-mobile-controls > .grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  :root[data-text-size="medium"] .pulse-mobile-controls > .grid > button {
+    justify-self: end;
+  }
+
   :root[data-text-size="large"] .mobile-bottom-nav {
     grid-template-columns: repeat(6, auto);
     column-gap: 2px;
@@ -3412,24 +3427,6 @@ td {
     min-height: 0;
   }
 
-  .mobile-financial-table-route {
-    display: flex;
-    flex-direction: column;
-    height: 100dvh;
-    overflow: hidden;
-    overscroll-behavior-y: contain;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  .mobile-financial-table-route > :not(.mobile-financial-table-scroll) {
-    flex-shrink: 0;
-  }
-
-  .mobile-financial-table-route > .mobile-financial-table-scroll {
-    flex: 1 1 auto;
-    min-height: 0;
-  }
-
   .option-drawer-mobile .mobile-trade-sheet {
     background: color-mix(in srgb, var(--bg-primary) 96%, var(--bg-inset));
   }
@@ -6098,6 +6095,76 @@ input[type="number"] {
   overflow-x: clip;
 }
 
+/* Table routes occupy the space between the app header and bottom navigation.
+   Visual/document routes must not opt into this contained scrolling contract. */
+@media (max-width: 767px), (orientation: landscape) and (max-height: 520px) and (max-width: 950px) {
+  html, body, #root {
+    /* Clip horizontal spill without creating a non-scrolling sticky ancestor. */
+    overflow-x: clip;
+  }
+
+  #root:has(> .app-content-shell > .mobile-financial-table-route) {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    min-height: 0;
+  }
+
+  .mobile-page-header {
+    flex-shrink: 0;
+  }
+
+  .app-content-shell:has(> .mobile-financial-table-route) {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+    padding-bottom: calc(61px + env(safe-area-inset-bottom));
+  }
+
+  .mobile-financial-table-route {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+    overscroll-behavior-y: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .mobile-financial-table-route > :not(.mobile-financial-table-scroll) {
+    flex-shrink: 0;
+  }
+
+  .mobile-financial-table-route > .mobile-financial-table-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .pulse-mobile-controls {
+    position: sticky;
+    top: calc(56px + env(safe-area-inset-top));
+    z-index: 35;
+    background: color-mix(in srgb, var(--bg-primary) 94%, transparent);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+  }
+
+  .recommendation-methodology-modal > header,
+  .recommendation-methodology-modal > footer {
+    padding-left: max(0.9rem, env(safe-area-inset-left));
+    padding-right: max(0.9rem, env(safe-area-inset-right));
+  }
+
+  .recommendation-methodology-modal > header {
+    padding-top: max(0.8rem, env(safe-area-inset-top));
+  }
+
+  .recommendation-methodology-modal > footer {
+    padding-bottom: max(0.8rem, env(safe-area-inset-bottom));
+  }
+}
+
 @media (max-width: 767px), (orientation: landscape) and (max-height: 520px) and (max-width: 950px) {
   .app-content-shell.is-option-route {
     padding-bottom: 0;
@@ -6125,15 +6192,6 @@ input[type="number"] {
   .pulse-mobile-read p {
     margin-top: 0.35rem;
     line-height: 1.35rem;
-  }
-
-  .pulse-mobile-controls {
-    position: sticky;
-    top: calc(56px + env(safe-area-inset-top));
-    z-index: 35;
-    background: color-mix(in srgb, var(--bg-primary) 94%, transparent);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
   }
 
 }
@@ -6200,8 +6258,12 @@ input[type="number"] {
 }
 
 @media (orientation: landscape) and (max-height: 520px) and (max-width: 950px) {
+  .app-content-shell:has(> .mobile-financial-table-route) {
+    padding-bottom: calc(42px + env(safe-area-inset-bottom));
+  }
+
   .pulse-mobile-controls {
-    top: 40px;
+    top: 45px;
   }
 
   .pulse-mobile-read {

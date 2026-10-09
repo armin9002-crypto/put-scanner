@@ -107,7 +107,7 @@ export default function DataBackupModal({ onClose, onImported }: DataBackupModal
 
   return (
     <div ref={overlayRef} className="motion-backdrop-surface fixed inset-0 z-[100] flex items-end justify-center p-0 sm:items-center sm:p-4" style={{ backgroundColor: 'rgba(0,0,0,0.72)' }} role="presentation" onMouseDown={event => { if (event.currentTarget === event.target) requestClose(); }}>
-      <section ref={setPanelRef} tabIndex={-1} className="motion-modal max-h-[94dvh] w-full overflow-y-auto rounded-t-2xl p-4 shadow-2xl outline-none sm:max-w-xl sm:rounded-2xl sm:p-5" style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }} role="dialog" aria-modal="true" aria-labelledby="data-backup-title">
+      <section ref={setPanelRef} tabIndex={-1} className="motion-modal max-h-[94dvh] w-full overflow-y-auto rounded-t-2xl p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl outline-none sm:pb-5 sm:max-w-xl sm:rounded-2xl sm:p-5" style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }} role="dialog" aria-modal="true" aria-labelledby="data-backup-title">
         <header className="flex items-start justify-between gap-3">
           <div>
             <h2 id="data-backup-title" className="text-lg font-semibold" style={{ color: 'var(--text)' }}>Data Backup</h2>

@@ -35,7 +35,9 @@ async function openFixture(page: Page, state: string) {
 }
 
 async function measure(page: Page): Promise<AccountMetrics> {
-  return page.getByRole('dialog').evaluate(dialog => {
+  return page.getByRole('dialog').evaluate(async dialog => {
+    // Measure the settled sheet, not its intentional entrance from below the viewport.
+    await Promise.all(dialog.getAnimations().map(animation => animation.finished));
     const panel = dialog as HTMLElement;
     const rect = panel.getBoundingClientRect();
     const header = panel.querySelector('header') ?? panel.firstElementChild;
