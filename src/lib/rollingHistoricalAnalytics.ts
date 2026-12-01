@@ -8,6 +8,7 @@ import {
   calculatePremiumCollected,
 } from './portfolioMetrics.ts';
 import { canonicalHistoricalRealizedDate } from './portfolioRealizedEconomics.ts';
+import { deriveAssignedLotEconomics, getPortfolioAssignment } from './portfolioAssignment.ts';
 import type { PortfolioTrade } from './portfolioStorage.ts';
 
 export const ROLLING_WINDOW_MONTHS = [3, 6, 12] as const;
@@ -324,7 +325,7 @@ function realizedPoint(
     value: grossRiskRepresented > 0 ? weightedValue / grossRiskRepresented : null,
     windowMonths,
     metric: 'realizedIrr',
-    tradesIncluded: records.length,
+    tradesIncluded: new Set(records.map(record => record.trade.id)).size,
     grossRiskRepresented,
   };
 }
@@ -398,6 +399,16 @@ export function buildRollingHistoricalAnalyticsSeries(
 
   const realizedRecords = metric === 'realizedIrr'
     ? trades.flatMap((trade): RealizedRecord[] => {
+      const assignment = getPortfolioAssignment(trade);
+      if (assignment) {
+        const economics = deriveAssignedLotEconomics(trade, { mark: null });
+        return economics?.sales.flatMap((sale): RealizedRecord[] => {
+          const annualized = sale.annualizedReturn;
+          return sale.date <= endDate && isFiniteNumber(annualized) && isFiniteNumber(sale.allocatedGrossRisk) && sale.allocatedGrossRisk > 0
+            ? [{ trade, date: sale.date, grossRisk: sale.allocatedGrossRisk, realizedIrr: annualized }]
+            : [];
+        }) ?? [];
+      }
       const date = canonicalHistoricalRealizedDate(trade);
       const realizedIrr = historyRealizedIrr(trade);
       const grossRisk = calculateEquityAtRisk(trade);

@@ -65,6 +65,7 @@ export default function CloudSyncProvider({ children }: { children: ReactNode })
     ...visibleSnapshot,
     canWrite: visibleSnapshot.phase === 'ready' || visibleSnapshot.phase === 'saving',
     reload: () => manager.reload(),
+    savePortfolioAssignment: (original, contracts, assignment) => manager.savePortfolioAssignment(visibleSnapshot.userId, original, contracts, assignment),
     restoreBackup: backup => manager.restoreBackup(backup),
     commitHistoricalPortfolioImport: request => manager.commitHistoricalPortfolioImport(request),
   }), [manager, visibleSnapshot]);

@@ -2,6 +2,8 @@ import { normalizeMarketTimestamp } from './marketTimestamp.ts';
 import type { MarketTimestampSource } from './marketTimestamp.ts';
 import type { OptionIntegrityReasonCode, OptionIntegrityStatus } from './types.ts';
 import { reconcilePortfolioTradeEconomics } from './portfolioRealizedEconomics.ts';
+import { deriveAssignedLotEconomics, isAssignmentIsoDate, validatePortfolioAssignment, type PortfolioAssignment, type AssignmentMark } from './portfolioAssignment.ts';
+import { usMarketDateIso } from './portfolioEntryDelta.ts';
 
 export type PortfolioTradeStatus = 'open' | 'closed' | 'expired' | 'assigned' | 'expired_price_pending';
 export type PortfolioResolutionType = 'expired_worthless' | 'expired_itm' | 'expired_price_pending';
@@ -22,6 +24,7 @@ export interface PortfolioTradeSnapshot {
 }
 
 export interface PortfolioMarketData {
+  assignmentMark?: AssignmentMark;
   /** Device-local current-market facts. These are excluded from cloud payloads and durable revisions. */
   underlyingPrice?: number | null;
   optionBid?: number | null;
@@ -82,6 +85,11 @@ export interface PortfolioTrade {
   soldPrice: number;
   soldDate: string;
   status: PortfolioTradeStatus;
+  /** Entry family shared by independently resolved quantities from the same fill. */
+  sourceLotId?: string;
+  assignment?: PortfolioAssignment;
+  /** Scope of the retained pre-assignment resolution fields on this slice. */
+  assignmentSource?: { status: PortfolioTradeStatus; contracts: number };
   notes?: string;
   closePrice?: number;
   closeDate?: string;
@@ -133,7 +141,11 @@ export const PORTFOLIO_DURABLE_SCHEMA_VERSION = 1 as const;
 /** Canonical account data. Current quotes and refresh bookkeeping are deliberately excluded. */
 export type DurablePortfolioTrade = Omit<PortfolioTrade, 'latestMarketData'>;
 
-export interface PortfolioStorageEnvelopeV1 extends DurableStateEnvelope<DurablePortfolioTrade[], 1> {
+export function portfolioSchemaVersion(trades: readonly DurablePortfolioTrade[]): 1 | 2 {
+  return trades.some(trade => trade.assignment || trade.sourceLotId || trade.assignmentSource) ? 2 : 1;
+}
+
+export interface PortfolioStorageEnvelopeV1 extends DurableStateEnvelope<DurablePortfolioTrade[], 1 | 2> {
   localMarketData?: Record<string, PortfolioMarketData>;
 }
 
@@ -246,6 +258,13 @@ function normalizeMarketData(value: unknown): PortfolioMarketData | undefined {
   });
 
   if (typeof value.lastFallbackOnly === 'boolean') marketData.lastFallbackOnly = value.lastFallbackOnly;
+  const mark = value.assignmentMark;
+  if (isRecord(mark) && typeof mark.price === 'number' && Number.isFinite(mark.price) && mark.price > 0
+    && isAssignmentIsoDate(mark.basisDate)
+    && typeof mark.stale === 'boolean') {
+    const observedAt = normalizeIsoTimestamp(mark.observedAt);
+    if (observedAt) marketData.assignmentMark = { price: mark.price, observedAt, basisDate: mark.basisDate, stale: mark.stale };
+  }
   if (['current', 'quote_inconsistent', 'refresh_failed', 'unavailable', 'no_usable_price'].includes(String(value.refreshOutcome))) marketData.refreshOutcome = value.refreshOutcome as PortfolioMarketData['refreshOutcome'];
   if (['clean', 'degraded', 'invalid'].includes(String(value.optionIntegrityStatus))) marketData.optionIntegrityStatus = value.optionIntegrityStatus as OptionIntegrityStatus;
   if (Array.isArray(value.optionIntegrityReasonCodes)) marketData.optionIntegrityReasonCodes = value.optionIntegrityReasonCodes.filter((reason): reason is OptionIntegrityReasonCode => typeof reason === 'string').slice(0, 8);
@@ -300,6 +319,14 @@ export function makePortfolioTradeId(): string {
   return `portfolio_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function assignmentHasOnlyDurableFields(value: unknown): value is PortfolioAssignment {
+  if (!isRecord(value) || !Object.keys(value).every(key =>
+    ['date', 'acquiredShares', 'grossCost', 'acquisitionFees', 'basisConfirmedThrough', 'events'].includes(key))) return false;
+  return Array.isArray(value.events) && value.events.every(event => isRecord(event) && Object.keys(event).every(key => (
+    event.kind === 'split' ? ['kind', 'date', 'numerator', 'denominator'] : ['kind', 'date', 'shares', 'price', 'fees']
+  ).includes(key)));
+}
+
 export function normalizePortfolioTrade(
   raw: unknown,
   options: { generateMissingFields?: boolean; timestampForMissingFields?: string } = {},
@@ -321,6 +348,14 @@ export function normalizePortfolioTrade(
   if (!ticker || strike == null || !expiration || contracts == null || soldPrice == null || !soldDate) return null;
   if (raw.optionType !== undefined && raw.optionType !== 'put') return null;
   if (raw.status !== undefined && (typeof raw.status !== 'string' || !VALID_STATUSES.includes(raw.status as PortfolioTradeStatus))) return null;
+  if (raw.sourceLotId !== undefined && (typeof raw.sourceLotId !== 'string' || !raw.sourceLotId.trim())) return null;
+  const source = raw.assignmentSource;
+  if (source !== undefined && (!isRecord(source) || !Object.keys(source).every(key => key === 'status' || key === 'contracts')
+    || !raw.assignment || !raw.sourceLotId
+    || !['open', 'expired', 'expired_price_pending', 'assigned'].includes(String(source.status))
+    || typeof source.contracts !== 'number' || !Number.isSafeInteger(source.contracts) || source.contracts < contracts)) return null;
+  if (raw.assignment !== undefined && (status !== 'assigned' || !assignmentHasOnlyDurableFields(raw.assignment)
+    || !validatePortfolioAssignment(raw.assignment, { expiration, soldDate, today: usMarketDateIso() }).valid)) return null;
 
   const now = options.timestampForMissingFields ?? new Date().toISOString();
   const id = typeof raw.id === 'string' && raw.id.trim()
@@ -345,7 +380,7 @@ export function normalizePortfolioTrade(
   const expirationBasisStatus = raw.expirationBasisStatus === 'provider_no_actions' ? raw.expirationBasisStatus : undefined;
   const expirationBasisCheckedFrom = expirationBasisStatus ? normalizeIsoDate(raw.expirationBasisCheckedFrom) : undefined;
   const finalOptionValue = nonNegativeNumber(raw.finalOptionValue);
-  const realizedPnl = finiteNumber(raw.realizedPnl);
+  const realizedPnl = raw.realizedPnl == null ? null : finiteNumber(raw.realizedPnl);
   const percentCaptured = finiteNumber(raw.percentCaptured);
   const premiumCollected = nonNegativeNumber(raw.premiumCollected);
   const daysHeld = nonNegativeNumber(raw.daysHeld);
@@ -375,7 +410,7 @@ export function normalizePortfolioTrade(
     ? raw.resolutionSource as PortfolioResolutionSource
     : undefined;
 
-  return {
+  const trade: PortfolioTrade = {
     id,
     ticker,
     optionType: 'put',
@@ -385,6 +420,9 @@ export function normalizePortfolioTrade(
     soldPrice,
     soldDate,
     status,
+    ...(raw.sourceLotId ? { sourceLotId: raw.sourceLotId as string } : {}),
+    ...(source ? { assignmentSource: source as PortfolioTrade['assignmentSource'] } : {}),
+    ...(raw.assignment ? { assignment: raw.assignment as PortfolioAssignment } : {}),
     notes: typeof raw.notes === 'string' ? raw.notes : typeof raw.note === 'string' ? raw.note : '',
     closePrice: closePrice ?? undefined,
     closeDate: closeDate ?? undefined,
@@ -422,6 +460,8 @@ export function normalizePortfolioTrade(
     latestMarketData: normalizeMarketData(raw.latestMarketData),
     importedSnapshot: normalizeImportedSnapshot(raw.importedSnapshot, generateMissingFields),
   };
+  if (trade.assignment && !deriveAssignedLotEconomics(trade, { mark: null })) return null;
+  return trade;
 }
 
 export function toDurablePortfolioTrade(trade: PortfolioTrade): DurablePortfolioTrade {
@@ -487,7 +527,7 @@ export function migratePortfolioState(
   value: unknown,
   options: PortfolioMigrationOptions = {},
 ): PortfolioStateMigrationOutcome {
-  if (inputVersion !== 0 && inputVersion !== PORTFOLIO_DURABLE_SCHEMA_VERSION) {
+  if (inputVersion !== 0 && inputVersion !== 1 && inputVersion !== 2) {
     return { status: 'unsupported_version', version: inputVersion };
   }
   if (!Array.isArray(value)) return { status: 'error', error: 'Portfolio data must be an array.' };
@@ -499,7 +539,7 @@ export function migratePortfolioState(
   for (let index = 0; index < value.length; index += 1) {
     const original = value[index];
     if (!isRecord(original)) return { status: 'error', error: `Portfolio trade ${index} is not an object.` };
-    if (inputVersion === PORTFOLIO_DURABLE_SCHEMA_VERSION && 'latestMarketData' in original) {
+    if (inputVersion !== 0 && 'latestMarketData' in original) {
       return { status: 'error', error: `Portfolio trade ${index} contains transient market data in the durable payload.` };
     }
     if (invalidPortfolioEnumFields(original)) {
@@ -531,6 +571,9 @@ export function migratePortfolioState(
 
     const normalized = normalizePortfolioTrade(prepared, { generateMissingFields: false });
     if (!normalized) return { status: 'error', error: `Portfolio trade ${index} is structurally invalid.` };
+    if (inputVersion === 1 && portfolioSchemaVersion([normalized]) === 2) {
+      return { status: 'error', error: 'Assignment details require Portfolio schema version 2.' };
+    }
     if (ids.has(normalized.id)) return { status: 'error', error: `Portfolio trade id ${normalized.id} is duplicated.` };
     ids.add(normalized.id);
     data.push(toDurablePortfolioTrade(normalized));
@@ -554,21 +597,21 @@ function normalizeLocalMarketData(value: unknown): Record<string, PortfolioMarke
 }
 
 function validatePortfolioEnvelope(value: unknown): PortfolioStorageEnvelopeV1 {
-  if (!isRecord(value) || value.schemaVersion !== PORTFOLIO_DURABLE_SCHEMA_VERSION) {
+  if (!isRecord(value) || (value.schemaVersion !== 1 && value.schemaVersion !== 2)) {
     throw new Error('Portfolio storage envelope is invalid.');
   }
   const updatedAt = normalizeEnvelopeTimestamp(value.updatedAt);
   if (updatedAt === undefined || !Number.isInteger(value.revision) || Number(value.revision) < 0) {
     throw new Error('Portfolio storage metadata is invalid.');
   }
-  const migrated = migratePortfolioState(PORTFOLIO_DURABLE_SCHEMA_VERSION, value.data);
+  const migrated = migratePortfolioState(value.schemaVersion, value.data);
   if (migrated.status !== 'ok') {
     throw new Error(migrated.status === 'error' ? migrated.error : 'Portfolio schema is unsupported.');
   }
   const localMarketData = normalizeLocalMarketData(value.localMarketData);
   if (localMarketData == null) throw new Error('Portfolio local market data is invalid.');
   return {
-    schemaVersion: PORTFOLIO_DURABLE_SCHEMA_VERSION,
+    schemaVersion: value.schemaVersion,
     updatedAt,
     revision: Number(value.revision),
     data: migrated.state.data,
@@ -582,7 +625,7 @@ export function createPortfolioStorageEnvelope(
   localMarketData: Record<string, PortfolioMarketData> = {},
 ): PortfolioStorageEnvelopeV1 {
   return validatePortfolioEnvelope({
-    schemaVersion: PORTFOLIO_DURABLE_SCHEMA_VERSION,
+    schemaVersion: portfolioSchemaVersion(data),
     updatedAt: metadata.updatedAt,
     revision: metadata.revision,
     data,
@@ -629,7 +672,7 @@ export function readPortfolioTrades(storage: StorageLike | null = getStorage()):
   if (!isRecord(parsed.value) || typeof parsed.value.schemaVersion !== 'number') {
     return { status: 'corrupt', error: 'Portfolio storage has an unexpected root value. The original value was preserved.', rawValue };
   }
-  if (parsed.value.schemaVersion !== PORTFOLIO_DURABLE_SCHEMA_VERSION) {
+  if (parsed.value.schemaVersion !== 1 && parsed.value.schemaVersion !== 2) {
     return { status: 'unsupported_version', version: parsed.value.schemaVersion, rawValue };
   }
   try {

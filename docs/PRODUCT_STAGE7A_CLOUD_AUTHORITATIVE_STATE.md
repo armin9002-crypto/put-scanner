@@ -124,3 +124,9 @@ Stage 7A deletes the Stage 4 migration planner/restore path, Stage 5 device iden
 10. Sign back in and confirm it returns from cloud.
 
 No automated test or rollout step should mutate a real production account.
+
+## Historical assignment saves
+
+The Portfolio namespace remains owner-scoped under existing RLS. A Portfolio containing confirmed assignment facts or split-lot lineage uses document schema version 2. Ordinary portfolios continue using version 1. Existing clients that support only version 1 must reject the newer document. A compatible client is required to edit or restore a version 2 portfolio. The account backup carries each namespace's actual schema version. No table migration or historical backfill is required.
+
+The assignment editor submits the reviewed original lot and complete broker-confirmed facts. The account manager checks the reviewed durable lot, validates the entire resulting Portfolio, and sends one owner- and revision-guarded update for all affected slices. It verifies the returned cloud state by reading the namespace, checking its exact revision and comparing its normalized payload. A conflict or unverified result requires reload and review. Quote refresh stores only transient account-session observations and generates no assignment mutation or revision. JSON backup includes the facts and lineage and omits market marks.

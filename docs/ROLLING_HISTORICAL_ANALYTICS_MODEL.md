@@ -37,7 +37,7 @@ For a rolling observation:
 - `availableDays` reports elapsed available history while the full lookback is unavailable, allowing the UI to show a raw-derived “x of y months available” label.
 - `requestedWindowMonths` always retains the selected period.
 
-A valid prefix is calculated rather than suppressed. Weighted metrics apply their normal eligibility and coverage rules to the effective interval. Realized AY uses canonical realization dates: actual `closeDate` for closed trades, `expiration` for held-to-expiration trades, and established assignment `resolvedDate` with the existing lifecycle fallback. Open and unresolved records have no realized event.
+A valid prefix is calculated rather than suppressed. Weighted metrics apply their normal eligibility and coverage rules to the effective interval. Realized AY uses canonical realization dates: actual `closeDate` for closed trades, `expiration` for held-to-expiration trades, and the established resolution date for legacy assignments with known realized economics. Each confirmed share disposition contributes on its actual sale date. Open and unresolved records have no realized event.
 
 Annualized Premium Run Rate uses `Premium in the effective interval × 365 / availableDays` while the dotted prefix is partial. The exact strategy-start observation has zero elapsed days, so its annualized value and factor are `null` rather than fabricated; subsequent positive-duration observations are finite. Once the requested calendar window is complete, the original selected-period convention remains exact: 3M uses ×4, 6M uses ×2, and 12M uses ×1. At the first full-window point, any small factor change is only the mathematically implied difference between the preceding actual-day partial factor and the requested calendar-period factor; the Premium interval and partial/full boundary remain unchanged. A valid positive-duration window with no originations is economically `0`; malformed premium inputs fail closed.
 
@@ -47,7 +47,7 @@ State observations are sampled daily because exposure and remaining DTE can chan
 
 - Closed: terminal date is `closeDate`.
 - Expired worthless / expired ITM: terminal date is `expiration`.
-- Assigned: terminal date is the established assignment resolution date.
+- Assigned puts leave the end-of-day option exposure series at confirmed assignment. Legacy records retain their established resolution-date fallback. Remaining shares never enter this series.
 - Open: its calculated state is bounded by `expiration`; it cannot remain exposed after expiry.
 - Same-day entry and terminal activity creates no EOD exposure because the terminal boundary is exclusive.
 
@@ -60,3 +60,9 @@ Weighted metrics exclude a missing or invalid metric from both numerator and den
 Entry metrics expose eligible/represented trade and Gross Risk counts. Realized AY exposes resolved represented trades and Gross Risk. Premium exposes originations, trailing Premium, the actual-day partial or selected-window full annualization factor, and annualized output. All returned values are raw numbers; formatting belongs to the chart.
 
 `buildRollingHistoricalAnalyticsSeries` returns requested/effective window metadata and prefix/full status. `buildPortfolioHistoricalStateSeries` returns daily point-in-time state and lifecycle coverage. Selector, period, hover, and date changes are client-local: zero browser requests, zero function invocations, zero provider acquisitions, zero Supabase writes, and no Portfolio rewrite or schema migration.
+
+## Confirmed share sales
+
+A confirmed disposition realizes net proceeds less its allocated remaining economic basis. The expiration chart attributes that amount once to the originating put's expiration month, quarter or year. A later disposal can therefore revise a past expiration cohort. The rolling Realized AY series first sees the sale on its actual disposition date. A historical observation excludes later sales even when the lot has since been fully liquidated.
+
+For each sale, allocate the lot's remaining original cash-secured gross risk (strike × 100 × assigned contracts initially) by the fraction of shares disposed. Simple realized annualized return equals sale P&L divided by its allocated gross risk times 365 divided by calendar days from the put entry to that sale. A zero-day return has no annualized value. Aggregate valid sale returns by allocated gross risk, alongside ordinary options weighted by their applicable gross risk. Open share capital contributes no realized AY. Captured premium excludes reconciled assignment investments from both numerator and denominator. Live prices are used only for the separate unrealized and combined share metrics.

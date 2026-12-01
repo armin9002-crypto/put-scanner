@@ -29,7 +29,7 @@ The states are genuinely different and remain separate, including their History 
 - **Expired ITM** is the terminal expiration economic result calculated from the underlying expiration close (or nearest prior trading close). It means assignment is likely, but Put Scanner has no broker confirmation.
 - **Assigned** records user-confirmed assignment. Confirmation requires broker information that cannot be inferred from the expiration price.
 
-An Expired ITM trade can have expiration payoff and realized option P&L. An Assigned record participates in realized-return analytics only when its durable record contains complete realized P&L economics; assignment share lots and later stock disposition are not modeled.
+An Expired ITM trade can have expiration payoff and realized option P&L. A legacy Assigned record preserves established realized economics. When broker-reconciled, its dated share sales supply realized P&L, and compatible underlying quotes supply the separate unrealized component. See [Historical trade entry](HISTORICAL_TRADE_ENTRY_MODEL.md#assigned-confirmed) for the lifecycle and basis rules.
 
 ## Total Realized AY
 

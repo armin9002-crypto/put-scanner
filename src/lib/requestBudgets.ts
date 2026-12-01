@@ -79,7 +79,7 @@ export const REQUEST_BUDGET_LEDGER: Record<RequestBudgetWorkflow, RequestBudgetL
     expected: { browserRequests: 3, functionInvocations: 3, providerAcquisitions: 3 },
     ceiling: { browserRequests: 3, functionInvocations: 3, providerAcquisitions: 3 },
     providerHttpAttemptCeiling: 13,
-    fixture: 'two tickers and two unique open-trade option chains; quote-only',
+    fixture: 'two unique eligible tickers in one price batch and two unique open-trade option chains; assigned-share holdings use that batch only and add no chains',
   },
   'portfolio-rolling-historical-analytics': {
     expected: { browserRequests: 0, functionInvocations: 0, providerAcquisitions: 0 },

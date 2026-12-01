@@ -1,4 +1,5 @@
 import { normalizeMarketTimestamp } from './marketTimestamp.ts';
+import { assignmentHoldingOutcome, deriveAssignedLotEconomics } from './portfolioAssignment.ts';
 import { makePortfolioContractKey } from './portfolioContractIdentity.ts';
 import {
   historyDaysHeld,
@@ -96,6 +97,29 @@ export const PORTFOLIO_HISTORICAL_CSV_COLUMNS = [
   'Provider Quote At',
   'Cache Timestamp',
   'Timestamp Source',
+  'Originating Entry Lot ID',
+  'Prior Resolution Status',
+  'Prior Resolution Contracts',
+  'Prior Resolution Date',
+  'Prior Recorded Realized P&L',
+  'Assignment Ownership',
+  'Assignment Date',
+  'Shares Acquired',
+  'Gross Acquisition Cost',
+  'Acquisition Fees',
+  'Economic Basis',
+  'Economic Basis per Acquired Share',
+  'Basis Confirmed Through',
+  'Shares Remaining',
+  'Remaining Economic Basis',
+  'Assigned Share Price',
+  'Share Quote Observed At',
+  'Share Quote Basis Date',
+  'Share Mark Status',
+  'Remaining Market Value',
+  'Unrealized Strategy P&L',
+  'Combined Strategy P&L',
+  'Share Sales and Splits (JSON)',
 ] as const;
 
 export type PortfolioHistoricalCsvCell = string | number | null | undefined;
@@ -155,9 +179,9 @@ function sourceCompatibleLifecycle(trade: PortfolioTrade): SourceCompatibleLifec
     return {
       status: 'Resolved',
       outcome: 'Assigned',
-      closeDate: trade.resolvedDate ?? trade.closeDate ?? null,
+      closeDate: trade.assignment?.date ?? trade.resolvedDate ?? trade.closeDate ?? null,
       closePrice: null,
-      underlyingResolutionPrice: null,
+      underlyingResolutionPrice: finite(trade.expirationClosePrice),
     };
   }
   return {
@@ -232,6 +256,23 @@ function resolutionEconomicsCells(trade: PortfolioTrade): PortfolioHistoricalCsv
   ];
 }
 
+function assignmentCells(trade: PortfolioTrade): PortfolioHistoricalCsvCell[] {
+  const details = trade.assignment;
+  const economics = deriveAssignedLotEconomics(trade);
+  const mark = economics?.mark;
+  return [
+    trade.sourceLotId, trade.assignmentSource?.status, trade.assignmentSource?.contracts,
+    details ? trade.resolvedDate : null, details ? trade.realizedPnl : null,
+    assignmentHoldingOutcome(trade), details?.date, details?.acquiredShares, details?.grossCost,
+    details?.acquisitionFees, economics?.acquiredEconomicBasis, economics?.effectiveBasisPerShare,
+    details?.basisConfirmedThrough, economics?.remainingShares, economics?.remainingEconomicBasis,
+    mark?.price, mark?.observedAt, mark?.basisDate,
+    economics && economics.remainingShares > 0 ? (mark ? (mark.stale ? 'stale' : 'current') : economics.markCoverage) : null,
+    economics?.marketValue, economics?.unrealizedPnl, economics?.combinedPnl,
+    details ? JSON.stringify(details.events) : null,
+  ];
+}
+
 function buildRow(trade: PortfolioTrade, markBasis: MarkBasis): PortfolioHistoricalCsvCell[] {
   const lifecycle = sourceCompatibleLifecycle(trade);
   return [
@@ -272,6 +313,7 @@ function buildRow(trade: PortfolioTrade, markBasis: MarkBasis): PortfolioHistori
     calculateNetCapitalAtRisk(trade),
     ...resolutionEconomicsCells(trade),
     ...currentMarketCells(trade, markBasis),
+    ...assignmentCells(trade),
   ];
 }
 

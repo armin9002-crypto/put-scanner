@@ -68,6 +68,8 @@ export interface BatchPriceData {
     fiftyTwoWeekHighPct: number | null;
     posIn52wRange: number | null;
     providerMarketTime?: number | null;
+    /** Timestamp paired with the reported price (not response retrieval time). */
+    priceObservedAt?: number | null;
   };
 }
 

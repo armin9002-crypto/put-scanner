@@ -4,7 +4,7 @@ import {
 } from '../durablePreferences.ts';
 import type { StorageLike } from '../durableStorage.ts';
 import {
-  PORTFOLIO_DURABLE_SCHEMA_VERSION,
+  portfolioSchemaVersion,
   readPortfolioTrades,
   toDurablePortfolioState,
 } from '../portfolioStorage.ts';
@@ -32,7 +32,7 @@ export function readAccountMemoryNamespace<Namespace extends CloudNamespace>(
     return {
       status: 'ok',
       document: {
-        schemaVersion: PORTFOLIO_DURABLE_SCHEMA_VERSION,
+        schemaVersion: portfolioSchemaVersion(result.status === 'ok' ? result.data : []),
         payload: { data: result.status === 'ok' ? toDurablePortfolioState(result.data) : [] },
       } as CloudNamespaceDocument<Namespace>,
     };

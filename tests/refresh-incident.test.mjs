@@ -55,6 +55,23 @@ test('HTTP revalidation acquires once and is not stored by CDN; ordinary reads r
   }
 });
 
+test('batch price fallback keeps the daily-close timestamp paired with its price', async t => {
+  invalidateYahooSession();
+  t.after(invalidateYahooSession);
+  const closeTime = Math.floor(Date.parse('2026-10-20T20:00:00Z') / 1000);
+  const unrelatedMarketTime = Math.floor(Date.parse('2026-10-21T15:00:00Z') / 1000);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ spark: { result: [{ symbol: 'PAIR', response: [{
+    meta: { regularMarketTime: unrelatedMarketTime, chartPreviousClose: 99 },
+    timestamp: [closeTime], indicators: { quote: [{ close: [100] }] },
+  }] }] } }));
+  const res = response();
+  await pricesHandler({ query: { tickers: 'PAIR', revalidate: '1' }, headers: {} }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.PAIR.price, 100);
+  assert.equal(res.body.PAIR.priceObservedAt, closeTime);
+  assert.equal(res.body.PAIR.providerMarketTime, unrelatedMarketTime);
+});
+
 test('HTTP cache revalidation does not override an open Yahoo options circuit', async t => {
   invalidateYahooSession();
   t.after(invalidateYahooSession);

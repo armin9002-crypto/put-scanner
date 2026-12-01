@@ -11,6 +11,7 @@ import type { OptionsChainData } from '../lib/types';
 import { isOptionContractIntegrityInvalid } from '../lib/optionMarketIntegrity';
 import { getOptionLastTradeFreshness } from '../lib/optionLastTradeFreshness';
 import { acquireOptionChains, canonicalOptionChainKey } from '../lib/optionChainRequests';
+import { normalizeMarketTimestamp } from '../lib/marketTimestamp';
 import { formatCurrency, formatDate, formatOptionPrice, formatPercent, formatPercentPoints, normalizeTimestampMs } from '../lib/format';
 import { calculateDte, calculateMoneyness, calculateVolumeOpenInterestRatio, calculateYieldPercent, isFiniteNumber, sanitizePositive } from '../lib/optionMetrics';
 import {
@@ -85,6 +86,7 @@ import {
   historyFinalValue,
   historyGrossRisk,
   historyOutcomeLabel,
+  historyPercentCaptured,
   historyPremium,
   historyPriceAtExpiration,
   historyRealizedIrr,
@@ -94,7 +96,7 @@ import {
   type RealizedHistoryMetric,
   type RealizedPnlPeriod,
 } from '../lib/portfolioHistoryAnalytics';
-import { applyTransientPortfolioMarketData, mergePortfolioLifecycleResults, mergePortfolioMarketRefresh, retainPortfolioMarketAfterUntrustedRefresh, findExactPortfolioPut, portfolioExactLast, acquirePortfolioValuationChain, requiresPortfolioLastFallback } from '../lib/portfolioMarketRefresh';
+import { applyTransientAssignedShareMark, applyTransientPortfolioMarketData, hasRefreshableAssignedShares, mergePortfolioLifecycleResults, mergePortfolioMarketRefresh, retainPortfolioMarketAfterUntrustedRefresh, findExactPortfolioPut, portfolioExactLast, acquirePortfolioValuationChain, requiresPortfolioLastFallback } from '../lib/portfolioMarketRefresh';
 import { useResponsiveMode } from '../lib/responsive';
 import MobileBottomSheet from '../components/mobile/MobileBottomSheet';
 import MobileSegmentedControl from '../components/mobile/MobileSegmentedControl';
@@ -158,6 +160,8 @@ import {
 } from '../lib/portfolioContractPositions';
 import { useAccountState } from '../lib/cloudState/accountStateContext';
 import { useBlockingOverlayBehavior } from '../lib/blockingOverlay';
+import PortfolioAssignmentManager from '../components/PortfolioAssignmentManager';
+import { deriveAssignedLotEconomics, summarizeAssignedHoldings, type PortfolioAssignment } from '../lib/portfolioAssignment';
 
 const OptionDetailDrawer = lazy(() => import('../components/OptionDetailDrawer'));
 const PortfolioHistoricalExcelImportModal = lazy(() => import('../components/PortfolioHistoricalExcelImportModal'));
@@ -173,6 +177,7 @@ type PortfolioOptionsLinkClick = (event: ReactMouseEvent<HTMLAnchorElement>, tra
 interface TradeModalProps {
   trade: PortfolioTrade | null;
   seed?: PortfolioTradeInput | null;
+  onAssign: (trade: PortfolioTrade) => void;
   onClose: () => void;
   onSave: (trade: PortfolioTradeInput, intent: ManualTradeSaveIntent, id?: string, options?: { keepOpen?: boolean }) => Promise<boolean>;
   onDelete: (id: string) => void;
@@ -978,6 +983,7 @@ function getArchiveOutcomeLabel(trade: PortfolioTrade): string {
 }
 
 function getArchiveOutcomeColor(trade: PortfolioTrade): string {
+  if (trade.status === 'assigned') return 'var(--orange)';
   if (getArchiveOutcomeLabel(trade) === 'Mixed') return 'var(--yellow)';
   if (trade.status === 'expired_price_pending' || trade.resolutionType === 'expired_price_pending') return 'var(--yellow)';
   if (trade.resolutionType === 'expired_itm') return 'var(--red)';
@@ -993,21 +999,14 @@ function getArchivedRealizedPnl(trade: PortfolioTrade): number | null {
   return historyRealizedPnl(trade);
 }
 
-function getArchivedPercentCaptured(trade: PortfolioTrade): number | null {
-  const premium = getArchivedPremium(trade);
-  const pnl = getArchivedRealizedPnl(trade);
-  if (isFiniteNumber(premium) && premium > 0 && isFiniteNumber(pnl)) return pnl / premium;
-  return isFiniteNumber(trade.percentCaptured) ? trade.percentCaptured : null;
-}
-
 function buildArchiveSummary(archivedTrades: PortfolioTrade[]) {
   const analytics = buildHistoryAnalytics(archivedTrades);
   return {
     ...analytics,
     archivedTrades: archivedTrades.length,
     avgPercentCaptured: analytics.blendedCapture,
-    expiredWorthless: archivedTrades.filter(trade => trade.resolutionType === 'expired_worthless').length,
-    expiredItm: archivedTrades.filter(trade => trade.resolutionType === 'expired_itm').length,
+    expiredWorthless: archivedTrades.filter(trade => trade.status === 'expired' && trade.resolutionType === 'expired_worthless').length,
+    expiredItm: archivedTrades.filter(trade => trade.status === 'expired' && trade.resolutionType === 'expired_itm').length,
   };
 }
 
@@ -1034,7 +1033,7 @@ function formatEntryIvInput(value: number | null | undefined): string {
   return value.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
 }
 
-function TradeModal({ trade, seed = null, onClose, onSave, onDelete }: TradeModalProps) {
+function TradeModal({ trade, seed = null, onClose, onSave, onDelete, onAssign }: TradeModalProps) {
   const marketDate = usMarketDateIso();
   const [ticker, setTicker] = useState(trade?.ticker ?? seed?.ticker ?? '');
   const [expiration, setExpiration] = useState(trade?.expiration ?? seed?.expiration ?? '');
@@ -1348,7 +1347,7 @@ function TradeModal({ trade, seed = null, onClose, onSave, onDelete }: TradeModa
           <p className="mt-2 text-[11px] leading-4" style={{ color: 'var(--text-dim)' }}>Price @ Exp. and realized P&amp;L resolve on Save. Expiration price will be resolved through Portfolio Maintenance if pending.</p>
         )}
         {tradeMode === 'historical' && historicalOutcome === 'assigned' && (
-          <p className="mt-2 text-[11px] leading-4" style={{ color: 'var(--text-dim)' }}>Assigned is a confirmed brokerage event; no stock proceeds or basis are invented.</p>
+          <p className="mt-2 text-[11px] leading-4" style={{ color: 'var(--text-dim)' }}>After saving, use Confirm assignment in History to enter the shares, cost and any sales from your broker.</p>
         )}
 
         <section className="trade-modal-preview mt-2 rounded-lg border p-2.5" aria-label="Derived trade preview" style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface)' }}>
@@ -1375,6 +1374,8 @@ function TradeModal({ trade, seed = null, onClose, onSave, onDelete }: TradeModa
         {saveError && <p role="alert" className="mt-2 rounded-lg px-3 py-2 text-[11px]" style={{ color: 'var(--red)', backgroundColor: 'rgba(239,68,68,0.10)', border: '1px solid rgba(239,68,68,0.24)' }}>{saveError}</p>}
 
         <div className="portfolio-trade-sheet__actions mt-2 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          {trade && (['open', 'assigned', 'expired_price_pending'].includes(trade.status) || trade.resolutionType === 'expired_itm')
+            ? <button type="button" className="button-secondary min-h-11 rounded-lg px-3 text-xs" onClick={() => onAssign(trade)}>Record assignment</button> : null}
           {trade ? (
             <button type="button" onClick={() => onDelete(trade.id)} className="pressable inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs" style={{ backgroundColor: 'rgba(239,68,68,0.12)', color: 'var(--red)', border: '1px solid rgba(239,68,68,0.28)' }}>
               <Trash2 className="h-3.5 w-3.5" /> Delete
@@ -1477,6 +1478,7 @@ function DeleteTradeConfirmation({
         <p id="delete-trade-confirm-description" className="mt-2 text-sm leading-5" style={{ color: 'var(--text-muted)' }}>
           This permanently deletes one durable entry lot: <strong style={{ color: 'var(--text)' }}>{trade.ticker} {formatCurrency(trade.strike)} Put</strong>, expiring {formatFullDate(trade.expiration)}, entered {formatHistoryDate(trade.soldDate)}.
         </p>
+        {trade.assignment && <p className="mt-2 text-sm">This also removes its assignment, share sales and remaining share balance.</p>}
         <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <button ref={cancelRef} type="button" onClick={onCancel} className="pressable min-h-11 rounded-lg px-4 py-2 text-xs font-medium" style={{ backgroundColor: 'var(--surface)', color: 'var(--text)', border: '1px solid var(--border)' }}>Cancel</button>
           <button type="button" onClick={onConfirm} className="pressable min-h-11 rounded-lg px-4 py-2 text-xs font-medium text-white" style={{ backgroundColor: 'var(--red)' }}>Delete</button>
@@ -1535,6 +1537,7 @@ export default function PortfolioPage() {
   const [historicalMetric, setHistoricalMetric] = useState<HistoricalMetric>('entryAy');
   const [historicalWindowMonths, setHistoricalWindowMonths] = useState<RollingWindowMonths>(6);
   const [deleteConfirmationTrade, setDeleteConfirmationTrade] = useState<PortfolioTrade | null>(null);
+  const [assignmentManagerTrade, setAssignmentManagerTrade] = useState<PortfolioTrade | null>(null);
   const compactCollapsedHistoryGroups = useMemo(() => Object.fromEntries(Object.entries(collapsedHistoryGroups).slice(-32)), [collapsedHistoryGroups]);
   const optionsNavigationState = useMemo<OptionsNavigationState>(() => createOptionsNavigationState('portfolio', {
     presentation: {
@@ -1606,6 +1609,8 @@ export default function PortfolioPage() {
 
   const summary = useMemo(() => calculatePortfolioSummary(trades), [trades]);
   const openTrades = useMemo(() => trades.filter(trade => trade.status === 'open'), [trades]);
+  const refreshableAssignedTrades = useMemo(() => trades.filter(hasRefreshableAssignedShares), [trades]);
+  const refreshTargetCount = openTrades.filter(trade => !isExpiredUnresolvedOpenTrade(trade)).length + refreshableAssignedTrades.length;
   const openPositions = useMemo(() => buildOpenContractPositions(openTrades, markBasis), [markBasis, openTrades]);
   const valuationLots = useMemo(() => buildPortfolioValuationLots(openPositions), [openPositions]);
   const allArchivedTrades = useMemo(() => trades.filter(isArchivedTrade).sort((a, b) => b.expiration.localeCompare(a.expiration)), [trades]);
@@ -1739,15 +1744,13 @@ export default function PortfolioPage() {
   }, [groupMode, scrollToSchedule, startTransientHighlight]);
 
   const editContractPosition = useCallback((trade: PortfolioTrade) => {
-    if (!isPortfolioContractPosition(trade)) {
-      setEditingTrade(trade);
+    if (isPortfolioContractPosition(trade) && trade.lotCount > 1) {
+      setEditingPosition(trade);
       return;
     }
-    if (trade.lotCount === 1) {
-      setEditingTrade(trade.lots[0]);
-      return;
-    }
-    setEditingPosition(trade);
+    const lot = isPortfolioContractPosition(trade) ? trade.lots[0] : trade;
+    if (lot.assignment) setAssignmentManagerTrade(lot);
+    else setEditingTrade(lot);
   }, []);
 
   const addToContractPosition = useCallback((position: PortfolioContractPosition) => {
@@ -1951,6 +1954,12 @@ export default function PortfolioPage() {
     if (current) setDeleteConfirmationTrade(current);
   }, []);
 
+  const handleSaveAssignment = useCallback(async (trade: PortfolioTrade, assignedContracts: number, assignment: PortfolioAssignment) => {
+    await account.savePortfolioAssignment(trade, assignedContracts, assignment);
+    setTrades(loadPortfolioTrades());
+    setDurableActivityNotice('Confirmed assignment facts saved and verified against your account.');
+  }, [account]);
+
   const confirmDeleteTrade = useCallback(() => {
     const pending = deleteConfirmationTrade;
     if (!pending) return;
@@ -1974,14 +1983,15 @@ export default function PortfolioPage() {
     try {
       const sweepTrades = loadPortfolioTrades();
       const open = sweepTrades.filter(trade => trade.status === 'open' && !isExpiredUnresolvedOpenTrade(trade));
-      if (open.length === 0) {
+      const assignedHoldings = sweepTrades.filter(hasRefreshableAssignedShares);
+      if (open.length === 0 && assignedHoldings.length === 0) {
         if (refreshGeneration !== quoteRefreshGenerationRef.current) return;
         setTrades(sweepTrades);
         return;
       }
 
       const nowIso = new Date().toISOString();
-      const tickers = [...new Set(open.map(trade => trade.ticker))];
+      const tickers = [...new Set([...open, ...assignedHoldings].map(trade => trade.ticker))];
       const batchPriceResult = await fetchBatchPricesResult(tickers, { mode: 'revalidate', signal: controller.signal }).catch(error => {
         if ((error as { name?: unknown })?.name === 'AbortError') throw error;
         return null;
@@ -1992,11 +2002,13 @@ export default function PortfolioPage() {
         const timestamp = isoToUnixSeconds(trade.expiration);
         return timestamp == null ? null : { ticker: trade.ticker, expirationTimestamp: timestamp };
       }).filter((item): item is { ticker: string; expirationTimestamp: number } => item != null);
-      const acquired = await acquireOptionChains<OptionsChainData>(requestItems, {
-        source: 'Portfolio:refreshOpenTrades',
-        limit: 3,
-        fetchChain: (ticker, timestamp) => acquirePortfolioValuationChain(() => fetchOptions(ticker, timestamp, { source: 'Portfolio:refreshOpenTrades', refreshMode: 'revalidate', signal: controller.signal })),
-      });
+      const acquired = requestItems.length > 0
+        ? await acquireOptionChains<OptionsChainData>(requestItems, {
+          source: 'Portfolio:refreshOpenTrades',
+          limit: 3,
+          fetchChain: (ticker, timestamp) => acquirePortfolioValuationChain(() => fetchOptions(ticker, timestamp, { source: 'Portfolio:refreshOpenTrades', refreshMode: 'revalidate', signal: controller.signal })),
+        })
+        : { byKey: new Map<string, OptionsChainData>(), failedKeys: new Set<string>() };
       const optionsByKey = acquired.byKey;
       const failedKeys = new Set(acquired.failedKeys);
       acquired.byKey.forEach((data, key) => {
@@ -2004,6 +2016,24 @@ export default function PortfolioPage() {
       });
 
       const refreshed = sweepTrades.map(trade => {
+        if (hasRefreshableAssignedShares(trade)) {
+          const ticker = trade.ticker.trim().toUpperCase();
+          const batchQuote = batchPrices?.[ticker];
+          const priceObservedAt = normalizeMarketTimestamp(batchQuote?.priceObservedAt);
+          const returnedByNetwork = batchPriceResult?.cacheSource !== 'network' || batchPriceResult.networkTickers?.has(ticker);
+          const price = priceObservedAt == null || (batchPriceResult?.staleFallbackUsed && trade.latestMarketData?.assignmentMark) || (!returnedByNetwork && !batchPriceResult?.staleFallbackUsed)
+            ? null
+            : sanitizePositive(batchQuote?.price);
+          if (price == null) partialFailure = true;
+          const observedAt = priceObservedAt != null ? new Date(priceObservedAt).toISOString() : nowIso;
+          return applyTransientAssignedShareMark(trade, {
+            price,
+            attemptedAt: nowIso,
+            observedAt,
+            basisDate: usMarketDateIso(observedAt),
+            stale: price == null || batchPriceResult == null || batchPriceResult.staleFallbackUsed,
+          });
+        }
         if (trade.status !== 'open') return trade;
         const remainingDte = calculateDte(trade.expiration);
         if (isFiniteNumber(remainingDte) && remainingDte < 0) {
@@ -2118,6 +2148,16 @@ export default function PortfolioPage() {
     }
   }, [persistTrades]);
 
+  // A quote sweep belongs to the account snapshot that started it. Do not let
+  // an in-flight result cross a sign-out or account switch boundary.
+  useEffect(() => {
+    quoteRefreshGenerationRef.current += 1;
+    quoteRefreshAbortRef.current?.abort();
+    quoteRefreshAbortRef.current = null;
+    quoteRefreshInFlightRef.current = false;
+    setRefreshing(false);
+  }, [account.userId]);
+
   useEffect(() => {
     if (autoRefreshStartedRef.current) return;
     if (account.phase !== 'ready' && account.phase !== 'anonymous') return;
@@ -2134,14 +2174,14 @@ export default function PortfolioPage() {
       autoRefreshStartTimerRef.current = null;
       autoRefreshStartedRef.current = false;
     };
-  }, [account.phase, handleRefreshOpenTrades]);
+  }, [account.phase, account.userId, handleRefreshOpenTrades]);
 
   const handleRetryResolve = useCallback(async (trade: PortfolioTrade) => {
     setResolvingArchiveIds(previous => new Set(previous).add(trade.id));
     try {
       const result = await getExpirationClosePrice(trade.ticker, trade.expiration, { forceRefresh: true, contractStartDate: trade.soldDate }).catch(() => null);
       const next = loadPortfolioTrades().map(current => {
-        if (current.id !== trade.id) return current;
+        if (current.id !== trade.id || current.updatedAt !== trade.updatedAt || current.status !== 'expired_price_pending') return current;
         return result
           ? resolveExpiredTradeWithClose(current, result.closePrice, result.closeDate, 'expiration_close', result.warning, undefined, result)
           : {
@@ -2163,7 +2203,7 @@ export default function PortfolioPage() {
   }, [persistTrades]);
 
   const handleManualExpirationClose = useCallback((trade: PortfolioTrade) => {
-    if (trade.status === 'closed') return;
+    if (trade.status !== 'expired' && trade.status !== 'expired_price_pending') return;
     const raw = window.prompt(`Set ${trade.ticker} expiration close for ${formatFullDate(trade.expiration)}`, trade.expirationClosePrice != null ? String(trade.expirationClosePrice) : '');
     if (raw == null) return;
     const close = parseNumber(raw.replace(/[$,]/g, ''));
@@ -2171,7 +2211,7 @@ export default function PortfolioPage() {
       window.alert('Enter a valid non-negative expiration close.');
       return;
     }
-    const next = loadPortfolioTrades().map(current => current.id === trade.id
+    const next = loadPortfolioTrades().map(current => current.id === trade.id && current.updatedAt === trade.updatedAt && current.status === trade.status
       ? resolveExpiredTradeWithClose(current, close, trade.expiration, 'manual_expiration_close')
       : current);
     persistTrades(next);
@@ -2284,7 +2324,7 @@ export default function PortfolioPage() {
             <section className="mobile-portfolio-hero px-4 pb-3 pt-3" style={{ backgroundColor: 'var(--surface)', borderBottom: '1px solid var(--border)' }}>
               <div className="portfolio-mobile-headline flex items-start justify-between gap-3">
                 <div className="min-w-0"><div className="text-[11px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-muted)' }}>Open trade book</div><div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-dim)' }}>{openPositions.length} {openPositions.length === 1 ? 'position' : 'positions'} · {markBasis.charAt(0).toUpperCase() + markBasis.slice(1)} marks</div></div>
-                <button type="button" onClick={() => void handleRefreshOpenTrades()} disabled={refreshing || openTrades.length === 0} className="pressable portfolio-mobile-refresh flex h-11 w-11 flex-none items-center justify-center rounded-full disabled:cursor-not-allowed disabled:opacity-40" aria-label="Refresh open trades" title="Refresh open trades" style={{ color: 'var(--accent-contrast)', backgroundColor: 'var(--accent)' }}><RefreshCw className={`h-5 w-5 ${refreshing ? 'animate-spin' : ''}`} /></button>
+                <button type="button" onClick={() => void handleRefreshOpenTrades()} disabled={refreshing || refreshTargetCount === 0} className="pressable portfolio-mobile-refresh flex h-11 w-11 flex-none items-center justify-center rounded-full disabled:cursor-not-allowed disabled:opacity-40" aria-label={refreshableAssignedTrades.length ? 'Refresh market marks' : 'Refresh open trades'} title="Refresh market marks" style={{ color: 'var(--accent-contrast)', backgroundColor: 'var(--accent)' }}><RefreshCw className={`h-5 w-5 ${refreshing ? 'animate-spin' : ''}`} /></button>
               </div>
               <div className="portfolio-mobile-metrics motion-refresh-region mt-2 grid grid-cols-4 border-y" data-refreshing={refreshing} style={{ borderColor: 'var(--border)' }}>
                 {[
@@ -2323,14 +2363,15 @@ export default function PortfolioPage() {
 
             {openPositions.length > 0 && <section className="portfolio-analytics-section border-t px-3.5 py-2" style={{ borderColor: 'var(--border)' }}><button type="button" onClick={() => setAnalyticsExpanded(expanded => !expanded)} aria-expanded={analyticsExpanded} aria-controls="portfolio-analytics-content" className="portfolio-analytics-disclosure pressable flex min-h-11 w-full items-center justify-between text-left"><span><h2 className="text-[16px] font-semibold" style={{ color: 'var(--text)' }}>Portfolio Analytics</h2><span className="portfolio-analytics-disclosure__hint">Concentration, timing, and policy signals</span></span><ChevronDown className={`h-4 w-4 transition-transform ${analyticsExpanded ? 'rotate-180' : ''}`} style={{ color: 'var(--text-muted)' }} aria-hidden="true" /></button><div id="portfolio-analytics-content">{analyticsExpanded && <div className="portfolio-analytics-content pb-2"><MobileSegmentedControl value={mobileAnalytics} onChange={setMobileAnalytics} label="Portfolio analytics" options={[{ value: 'maturity', label: 'Maturity' }, { value: 'ticker', label: 'Exposure' }, { value: 'attention', label: 'Attention' }, { value: 'close', label: 'Close' }]} /><div className="mt-2">{mobileAnalytics === 'maturity' && <CompactExposureBars title="Maturity Wall" groups={groupByExpiration(openPositions, markBasis)} labelFormatter={formatShortDate} emptyLabel="No maturities." onGroupClick={drillToExpiration} />}{mobileAnalytics === 'ticker' && <ConcentrationBars title="Exposure by Ticker" groups={groupByTicker(openPositions, markBasis)} totalGrossRisk={sumValues(openPositions.map(calculateEquityAtRisk))} maxItems={8} onGroupClick={drillToTicker} />}{mobileAnalytics === 'attention' && <NeedsAttentionList items={buildNeedsAttention(openPositions).slice(0, 5)} onDetailsClick={openDrawer} onNavigate={drillToTrade} optionsNavigationState={optionsNavigationState} onOptionsNavigate={navigateToPortfolioOptions} />}{mobileAnalytics === 'close' && <CloseCandidatesCard candidates={buildCloseCandidates(openPositions, markBasis).slice(0, 5)} onNavigate={drillToTrade} optionsNavigationState={optionsNavigationState} onOptionsNavigate={navigateToPortfolioOptions} />}</div></div>}</div></section>}
 
-            {allArchivedTrades.length > 0 && <section className="border-t px-3.5 py-3" style={{ borderColor: 'var(--border)' }}><button type="button" onClick={() => setMobileHistoryOpen(current => !current)} className="pressable flex min-h-11 w-full items-center justify-between text-left" aria-expanded={mobileHistoryOpen}><span><b className="block text-[15px]" style={{ color: 'var(--text)' }}>History</b><span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>{buildHistoricalContractPositions(scopedArchivedTrades).length} positions · {scopedArchivedTrades.length} entries · {formatCurrency(archiveSummary.realizedPnl, 0)} realized</span></span><ChevronDown className={`h-4 w-4 transition-transform ${mobileHistoryOpen ? 'rotate-180' : ''}`} /></button>{mobileHistoryOpen && <ArchiveHistorySection mobileLayout rollingTrades={scopedHistoryTrades} trades={scopedArchivedTrades} onlyShowEtfs={onlyShowEtfs} onOnlyShowEtfsChange={setOnlyShowEtfs} excludedUnknownTickers={historyInstrumentScope.excludedUnknownTickers} resolvingIds={resolvingArchiveIds} onRetryResolve={handleRetryResolve} onManualExpirationClose={handleManualExpirationClose} onRequestWorthlessConfirmation={setWorthlessConfirmationTrade} onEdit={editContractPosition} onDelete={requestDeleteTrade} optionsNavigationState={optionsNavigationState} onOptionsNavigate={navigateToPortfolioOptions} outcomeFilter={historyOutcomeFilter} onOutcomeFilterChange={setHistoryOutcomeFilter} historyGroupMode={historyGroupMode} onHistoryGroupModeChange={setHistoryGroupMode} collapsedHistoryGroups={collapsedHistoryGroups} onCollapsedHistoryGroupsChange={setCollapsedHistoryGroups} historySortField={historySortField} onHistorySortFieldChange={setHistorySortField} historySortDir={historySortDir} onHistorySortDirChange={setHistorySortDir} historicalMetric={historicalMetric} onHistoricalMetricChange={setHistoricalMetric} historicalWindowMonths={historicalWindowMonths} onHistoricalWindowMonthsChange={setHistoricalWindowMonths} />}</section>}
+            {allArchivedTrades.length > 0 && <section className="border-t px-3.5 py-3" style={{ borderColor: 'var(--border)' }}><button type="button" onClick={() => setMobileHistoryOpen(current => !current)} className="pressable flex min-h-11 w-full items-center justify-between text-left" aria-expanded={mobileHistoryOpen}><span><b className="block text-[15px]" style={{ color: 'var(--text)' }}>History</b><span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>{buildHistoricalContractPositions(scopedArchivedTrades).length} positions · {scopedArchivedTrades.length} entries · {formatCurrency(archiveSummary.realizedPnl, 0)} {archiveSummary.resolvedTrades < scopedArchivedTrades.length ? 'known realized' : 'realized'}</span></span><ChevronDown className={`h-4 w-4 transition-transform ${mobileHistoryOpen ? 'rotate-180' : ''}`} /></button>{mobileHistoryOpen && <ArchiveHistorySection mobileLayout rollingTrades={scopedHistoryTrades} trades={scopedArchivedTrades} onlyShowEtfs={onlyShowEtfs} onOnlyShowEtfsChange={setOnlyShowEtfs} excludedUnknownTickers={historyInstrumentScope.excludedUnknownTickers} resolvingIds={resolvingArchiveIds} onRetryResolve={handleRetryResolve} onManualExpirationClose={handleManualExpirationClose} onRequestWorthlessConfirmation={setWorthlessConfirmationTrade} onManageAssignment={setAssignmentManagerTrade} onEdit={editContractPosition} onDelete={requestDeleteTrade} optionsNavigationState={optionsNavigationState} onOptionsNavigate={navigateToPortfolioOptions} outcomeFilter={historyOutcomeFilter} onOutcomeFilterChange={setHistoryOutcomeFilter} historyGroupMode={historyGroupMode} onHistoryGroupModeChange={setHistoryGroupMode} collapsedHistoryGroups={collapsedHistoryGroups} onCollapsedHistoryGroupsChange={setCollapsedHistoryGroups} historySortField={historySortField} onHistorySortFieldChange={setHistorySortField} historySortDir={historySortDir} onHistorySortDirChange={setHistorySortDir} historicalMetric={historicalMetric} onHistoricalMetricChange={setHistoricalMetric} historicalWindowMonths={historicalWindowMonths} onHistoricalWindowMonthsChange={setHistoricalWindowMonths} />}</section>}
           </>
         )}
 
         {mobilePositionControlsOpen && <MobileBottomSheet title="Position display & sort" description="Refine the open-position scan without reloading data" onClose={() => setMobilePositionControlsOpen(false)} footer={<button type="button" onClick={() => setMobilePositionControlsOpen(false)} className="mobile-sheet-action primary w-full">Done</button>}><div className="space-y-4"><label htmlFor="mobile-portfolio-sort" className="block"><span className="mobile-sheet-label">Sort positions</span><select id="mobile-portfolio-sort" value={sortField} onChange={event => setSortField(event.target.value as PortfolioScheduleSortField)} className="mobile-control-field w-full">{PORTFOLIO_SCHEDULE_SORT_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label><div><span className="mobile-sheet-label">Direction</span><MobileSegmentedControl value={sortDir} onChange={setSortDir} label="Position sort direction" options={[{ value: 'asc', label: 'Ascending' }, { value: 'desc', label: 'Descending' }]} /></div><div><span className="mobile-sheet-label">Optional detail</span><DisplayToggle checked={showEntryDeltas} onChange={setShowEntryDeltas} label="Show Entry Deltas / IV" className="min-h-11 w-full" /></div></div></MobileBottomSheet>}
         {mobileActionsOpen && <MobileBottomSheet title="Portfolio actions" onClose={() => setMobileActionsOpen(false)}><div className="space-y-2"><button type="button" onClick={() => { setMobileActionsOpen(false); setShowAddModal(true); }} className="mobile-sheet-action primary w-full"><Plus className="h-4 w-4" /> Add Trade</button><PortfolioDataTools historicalAvailable={historicalExcelImportAvailable} onHistorical={() => { setMobileActionsOpen(false); setShowHistoricalExcelImport(true); }} onBackup={() => { setMobileActionsOpen(false); setShowDataBackup(true); }} /><button type="button" onClick={() => { setMobileActionsOpen(false); setShowMaintenance(true); setMaintenanceMessage(''); }} className="mobile-sheet-action secondary w-full"><Wrench className="h-4 w-4" /> Portfolio Maintenance</button></div></MobileBottomSheet>}
-        {(showAddModal || editingTrade) && <TradeModal trade={editingTrade} seed={addPositionSeed} onClose={() => { setShowAddModal(false); setEditingTrade(null); setAddPositionSeed(null); }} onSave={handleSaveTrade} onDelete={requestDeleteTrade} />}
-        {editingPosition && <ContractPositionEditor position={editingPosition} onClose={() => setEditingPosition(null)} onEditLot={lot => { setEditingPosition(null); setEditingTrade(lot); }} onAddToPosition={addToContractPosition} />}
+        {(showAddModal || editingTrade) && <TradeModal trade={editingTrade} seed={addPositionSeed} onClose={() => { setShowAddModal(false); setEditingTrade(null); setAddPositionSeed(null); }} onSave={handleSaveTrade} onAssign={lot => { setEditingTrade(null); setAssignmentManagerTrade(lot); }} onDelete={requestDeleteTrade} />}
+        {editingPosition && <ContractPositionEditor position={editingPosition} onClose={() => setEditingPosition(null)} onEditLot={lot => { setEditingPosition(null); editContractPosition(lot); }} onAddToPosition={addToContractPosition} />}
+        {assignmentManagerTrade && <PortfolioAssignmentManager trade={assignmentManagerTrade} onClose={() => setAssignmentManagerTrade(null)} onSave={(contracts, assignment) => handleSaveAssignment(assignmentManagerTrade, contracts, assignment)} />}
         {drawerSelection && <ErrorBoundary title="Option sheet unavailable" message="Close it and try again."><Suspense fallback={null}><OptionDetailDrawer option={drawerSelection.option} ticker={drawerSelection.ticker} expirationLabel={drawerSelection.expirationLabel} dte={drawerSelection.dte} underlyingPrice={drawerSelection.underlyingPrice} onClose={() => setDrawerSelection(null)} /></Suspense></ErrorBoundary>}
         {showHistoricalExcelImport && <Suspense fallback={null}><PortfolioHistoricalExcelImportModal trades={trades} markBasis={markBasis} onClose={() => setShowHistoricalExcelImport(false)} onImported={handleHistoricalExcelImported} /></Suspense>}
         {showDataBackup && <Suspense fallback={null}><DataBackupModal onClose={() => setShowDataBackup(false)} onImported={handleBackupImported} /></Suspense>}
@@ -2355,9 +2396,9 @@ export default function PortfolioPage() {
             <button onClick={() => { setShowMaintenance(true); setMaintenanceMessage(''); }} className="button-secondary inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs whitespace-nowrap" style={{ backgroundColor: 'var(--surface)', color: 'var(--text)', border: '1px solid var(--border)' }}>
               <Wrench className="w-3.5 h-3.5" /> Maintenance
             </button>
-            <button onClick={handleRefreshOpenTrades} disabled={refreshing || openTrades.length === 0} data-action-tier="primary" className="button-primary portfolio-refresh-action inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap" style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}>
+            <button onClick={handleRefreshOpenTrades} disabled={refreshing || refreshTargetCount === 0} data-action-tier="primary" className="button-primary portfolio-refresh-action inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap" style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}>
               {refreshing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-              Refresh Open Trades
+              {refreshableAssignedTrades.length ? 'Refresh Market Marks' : 'Refresh Open Trades'}
             </button>
           </div>}
         />
@@ -2769,6 +2810,7 @@ export default function PortfolioPage() {
               onRetryResolve={handleRetryResolve}
               onManualExpirationClose={handleManualExpirationClose}
               onRequestWorthlessConfirmation={setWorthlessConfirmationTrade}
+              onManageAssignment={setAssignmentManagerTrade}
               onEdit={editContractPosition}
               onDelete={requestDeleteTrade}
               optionsNavigationState={optionsNavigationState}
@@ -2806,11 +2848,12 @@ export default function PortfolioPage() {
             setEditingTrade(null);
             setAddPositionSeed(null);
           }}
-          onSave={handleSaveTrade}
+          onSave={handleSaveTrade} onAssign={lot => { setEditingTrade(null); setAssignmentManagerTrade(lot); }}
           onDelete={requestDeleteTrade}
         />
       )}
-      {editingPosition && <ContractPositionEditor position={editingPosition} onClose={() => setEditingPosition(null)} onEditLot={lot => { setEditingPosition(null); setEditingTrade(lot); }} onAddToPosition={addToContractPosition} />}
+      {editingPosition && <ContractPositionEditor position={editingPosition} onClose={() => setEditingPosition(null)} onEditLot={lot => { setEditingPosition(null); editContractPosition(lot); }} onAddToPosition={addToContractPosition} />}
+      {assignmentManagerTrade && <PortfolioAssignmentManager trade={assignmentManagerTrade} onClose={() => setAssignmentManagerTrade(null)} onSave={(contracts, assignment) => handleSaveAssignment(assignmentManagerTrade, contracts, assignment)} />}
 
       {drawerSelection && (
         <ErrorBoundary title="Option drawer unavailable" message="The option detail drawer could not render. Close it and try again.">
@@ -2946,6 +2989,7 @@ function MobileHistoryTradeRow({
   onRetryResolve,
   onManualExpirationClose,
   onRequestWorthlessConfirmation,
+  onManageAssignment,
   onEdit,
   onDelete,
   optionsNavigationState,
@@ -2956,6 +3000,7 @@ function MobileHistoryTradeRow({
   onRetryResolve: (trade: PortfolioTrade) => void;
   onManualExpirationClose: (trade: PortfolioTrade) => void;
   onRequestWorthlessConfirmation: (trade: PortfolioTrade) => void;
+  onManageAssignment: (trade: PortfolioTrade) => void;
   onEdit: (trade: PortfolioTrade) => void;
   onDelete: (id: string) => void;
   optionsNavigationState?: unknown;
@@ -2965,18 +3010,21 @@ function MobileHistoryTradeRow({
   const position = isPortfolioContractPosition(trade) ? trade : null;
   const multiLot = (position?.lotCount ?? 1) > 1;
   const lifecycleTrade = position?.lots[0] ?? trade;
-  const pending = !multiLot && (lifecycleTrade.status === 'expired_price_pending' || lifecycleTrade.resolutionType === 'expired_price_pending');
+  const pending = !multiLot && lifecycleTrade.status === 'expired_price_pending';
   const canEnterExpirationPrice = pending;
   const canCorrectExpirationClose = !multiLot && lifecycleTrade.status === 'expired' && !pending;
   const canConfirmWorthless = !multiLot && isManualWorthlessConfirmationEligible(lifecycleTrade);
+  const canManageAssignment = !multiLot && (lifecycleTrade.status === 'assigned' || lifecycleTrade.resolutionType === 'expired_itm' || pending);
+  const shareTotals = summarizeAssignedHoldings(position?.lots ?? [trade]);
+  const assignmentEconomics = !multiLot ? deriveAssignedLotEconomics(lifecycleTrade, { today: todayIso() }) : null;
   const realizedPnl = getArchivedRealizedPnl(trade);
-  const percentCaptured = getArchivedPercentCaptured(trade);
+  const percentCaptured = historyPercentCaptured(trade);
   const realizedIrr = historyRealizedIrr(trade);
   return (
     <article className="portfolio-history-mobile-row" data-expanded={expanded ? 'true' : 'false'}>
       <button type="button" className="portfolio-history-mobile-row__summary" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
         <span className="portfolio-history-mobile-row__identity"><span className="portfolio-history-group-chevron" aria-hidden="true">{expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}</span><strong className="font-mono">{trade.ticker}</strong><span>Exp. {formatHistoryDate(trade.expiration)}</span><span className="font-mono">{formatCurrency(trade.strike)}</span></span>
-        <span className="portfolio-history-mobile-row__primary"><span><small>Realized P&amp;L</small><b className="font-mono" style={{ color: pnlColor(realizedPnl) }}>{formatCurrency(realizedPnl)}</b></span><span><small>Realized AY</small><b className="font-mono" style={{ color: pnlColor(realizedIrr) }}>{formatPctValue(realizedIrr)}</b></span></span>
+        <span className="portfolio-history-mobile-row__primary"><span><small>Realized P&amp;L</small><b className="font-mono" style={{ color: pnlColor(realizedPnl) }}>{formatCurrency(realizedPnl)}</b></span><span><small>{shareTotals.count ? 'Assigned combined' : 'Realized AY'}</small><b className="font-mono" style={{ color: pnlColor(shareTotals.count ? shareTotals.combined : realizedIrr) }}>{shareTotals.count ? formatCurrency(shareTotals.combined) : formatPctValue(realizedIrr)}</b></span></span>
       </button>
       {expanded && <div className="portfolio-history-mobile-row__details motion-disclosure">
         <div className="portfolio-history-mobile-row__meta">Entry {position ? formatPositionEntryDate(position) : formatHistoryDate(trade.soldDate)} · {formatDays(historyDaysHeld(trade))} held · {getArchiveOutcomeLabel(trade)}</div>
@@ -2991,6 +3039,7 @@ function MobileHistoryTradeRow({
           <Metric label="Entry IV" value={formatPercentPoints(historyEntryIv(trade), 1)} />
           <Metric label="Underlying @ Resolution" value={formatCurrency(historyPriceAtExpiration(trade))} detail="Underlying price at expiration for expired lots, or at the historical contract close for manually closed lots." />
           <Metric label="Entry Delta" value={formatDelta(trade.entryDelta)} />
+          {assignmentEconomics && <><Metric label="Shares remaining" value={String(assignmentEconomics.remainingShares)} /><Metric label="Combined P&L" value={formatCurrency(assignmentEconomics.combinedPnl)} color={pnlColor(assignmentEconomics.combinedPnl)} /></>}
         </div>
         {trade.resolutionWarning && <p className="mt-2 text-[10px]" style={{ color: 'var(--yellow)' }}>{trade.resolutionWarning}</p>}
         <div className="portfolio-history-mobile-row__actions">
@@ -2998,6 +3047,7 @@ function MobileHistoryTradeRow({
           {canConfirmWorthless && <button type="button" onClick={() => onRequestWorthlessConfirmation(lifecycleTrade)} className="tap-target rounded-md px-2 text-[11px]" style={{ backgroundColor: 'var(--surface-alt)', color: 'var(--text)', border: '1px solid var(--border)' }}>Confirm Worthless</button>}
           {canEnterExpirationPrice && <button type="button" onClick={() => onManualExpirationClose(lifecycleTrade)} className="tap-target rounded-md px-2 text-[11px]" style={{ backgroundColor: 'var(--surface-alt)', color: 'var(--text)', border: '1px solid var(--border)' }}>Enter Exp. Price</button>}
           {canCorrectExpirationClose && <button type="button" onClick={() => onManualExpirationClose(lifecycleTrade)} className="tap-target flex items-center justify-center rounded-md px-2" aria-label={`Correct Price @ Exp. for ${trade.ticker}`} title="Correct Price @ Exp." style={{ color: 'var(--text-muted)', backgroundColor: 'var(--surface-alt)' }}><Wrench className="h-4 w-4" /></button>}
+          {canManageAssignment && <button type="button" onClick={() => onManageAssignment(lifecycleTrade)} className="tap-target rounded-md px-2 text-[11px]" style={{ backgroundColor: 'var(--accent-bg)', color: 'var(--accent-light)', border: '1px solid var(--accent-border)' }}>{lifecycleTrade.assignment ? 'Manage shares' : 'Confirm assignment'}</button>}
           <button type="button" onClick={() => onEdit(trade)} className="tap-target flex items-center justify-center rounded-md px-2" aria-label={`Edit ${trade.ticker} trade`} style={{ color: 'var(--text-muted)', backgroundColor: 'var(--surface-alt)' }}><Edit2 className="h-4 w-4" /></button>
           {!multiLot && <button type="button" onClick={() => onDelete(lifecycleTrade.id)} className="tap-target flex items-center justify-center rounded-md px-2" aria-label={`Delete ${trade.ticker} trade`} style={{ color: 'var(--red)', backgroundColor: 'rgba(239,68,68,0.1)' }}><Trash2 className="h-4 w-4" /></button>}
         </div>
@@ -3017,6 +3067,7 @@ function ArchiveHistorySection({
   onRetryResolve,
   onManualExpirationClose,
   onRequestWorthlessConfirmation,
+  onManageAssignment,
   onEdit,
   onDelete,
   optionsNavigationState,
@@ -3046,6 +3097,7 @@ function ArchiveHistorySection({
   onRetryResolve: (trade: PortfolioTrade) => void;
   onManualExpirationClose: (trade: PortfolioTrade) => void;
   onRequestWorthlessConfirmation: (trade: PortfolioTrade) => void;
+  onManageAssignment: (trade: PortfolioTrade) => void;
   onEdit: (trade: PortfolioTrade) => void;
   onDelete: (id: string) => void;
   optionsNavigationState?: unknown;
@@ -3066,6 +3118,9 @@ function ArchiveHistorySection({
   onHistoricalWindowMonthsChange: (windowMonths: RollingWindowMonths) => void;
 }) {
   const visibleTrades = useMemo(() => filterHistoryTrades(trades, outcomeFilter), [outcomeFilter, trades]);
+  const [metricsMode, setMetricsMode] = useState<'shares' | 'options'>('shares');
+  const shares = useMemo(() => summarizeAssignedHoldings(visibleTrades), [visibleTrades]);
+  const shareMetrics = shares.count > 0 && metricsMode === 'shares';
   const visiblePositions = useMemo(() => buildHistoricalContractPositions(visibleTrades), [visibleTrades]);
   const visibleSummary = useMemo(() => buildArchiveSummary(visibleTrades), [visibleTrades]);
   const visibleGroups = useMemo(() => buildHistoryGroups(visiblePositions, groupMode), [groupMode, visiblePositions]);
@@ -3114,6 +3169,8 @@ function ArchiveHistorySection({
       </th>
     );
   };
+  const assignmentFilters: HistoryOutcome[] = ['assigned', 'holding', 'sold', 'partially_sold', 'unconfirmed'];
+  const selectedFilter = assignmentFilters.includes(outcomeFilter) ? 'assigned' : outcomeFilter;
   const mobileHistoryClass = mobileLayout ? '' : 'md:hidden';
   const desktopHistoryClass = mobileLayout ? 'hidden' : 'hidden md:block';
 
@@ -3133,7 +3190,7 @@ function ArchiveHistorySection({
           </label>
           <div className="portfolio-history-control-group inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-lg p-0.5" role="group" aria-label="Filter history by" style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }}>
             <span className="shrink-0 px-1.5 text-[9px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-dim)' }}>View</span>
-            {HISTORY_FILTERS.map(filter => <button type="button" key={filter.value} onClick={() => onOutcomeFilterChange(filter.value)} aria-pressed={outcomeFilter === filter.value} className="min-h-11 shrink-0 rounded-md px-2 py-1 text-[10px] font-semibold whitespace-nowrap sm:min-h-8" style={{ backgroundColor: outcomeFilter === filter.value ? 'var(--accent-bg)' : 'transparent', color: outcomeFilter === filter.value ? 'var(--accent-light)' : 'var(--text-muted)', border: `1px solid ${outcomeFilter === filter.value ? 'var(--accent-border)' : 'transparent'}` }}>{filter.label}</button>)}
+            {HISTORY_FILTERS.map(filter => <button type="button" key={filter.value} onClick={() => onOutcomeFilterChange(filter.value)} aria-pressed={selectedFilter === filter.value} className="min-h-11 shrink-0 rounded-md px-2 py-1 text-[10px] font-semibold whitespace-nowrap sm:min-h-8" style={{ backgroundColor: selectedFilter === filter.value ? 'var(--accent-bg)' : 'transparent', color: selectedFilter === filter.value ? 'var(--accent-light)' : 'var(--text-muted)', border: `1px solid ${selectedFilter === filter.value ? 'var(--accent-border)' : 'transparent'}` }}>{filter.label}</button>)}
           </div>
           <div className="portfolio-history-control-group inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-lg p-0.5" role="group" aria-label="Group history by" style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }}>
             <span className="shrink-0 px-1.5 text-[9px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-dim)' }}>Group by</span>
@@ -3147,18 +3204,27 @@ function ArchiveHistorySection({
             </select>
             <button type="button" onClick={() => onHistorySortDirChange(current => current === 'asc' ? 'desc' : 'asc')} disabled={!historySortField} className="pressable mobile-control-button min-w-11 px-3 disabled:opacity-40" aria-label={historySortField ? `Sort ${historySortDir === 'asc' ? 'ascending; activate for descending' : 'descending; activate for ascending'}` : 'Choose a History sort field first'} title={historySortField ? (historySortDir === 'asc' ? 'Ascending' : 'Descending') : 'Choose a sort field first'}>{historySortDir === 'asc' ? '↑' : '↓'}</button>
           </div>}
+          {shares.count > 0 && <select className="rounded-md border px-2 py-1 text-xs" aria-label="History summary metrics" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }} value={metricsMode} onChange={event => setMetricsMode(event.target.value as 'shares' | 'options')}><option value="shares">Assigned share metrics</option><option value="options">Option entry metrics</option></select>}
+          {assignmentFilters.includes(outcomeFilter) && <select aria-label="Assigned ownership state" className="rounded-md border px-2 py-1 text-xs" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }} value={outcomeFilter} onChange={event => onOutcomeFilterChange(event.target.value as HistoryOutcome)}><option value="assigned">All assignments</option><option value="unconfirmed">Unconfirmed ownership</option><option value="holding">Holding</option><option value="partially_sold">Partially sold</option><option value="sold">Sold</option></select>}
           {groupMode !== 'none' && visibleGroups.length > 0 && <button type="button" onClick={toggleAllHistoryGroups} className="min-h-11 shrink-0 rounded-lg px-2 py-1.5 text-[11px] whitespace-nowrap sm:min-h-8" style={{ backgroundColor: 'var(--surface)', color: 'var(--text-muted)', border: '1px solid var(--border)' }}>{allHistoryGroupsCollapsed ? 'Expand All' : 'Collapse All'}</button>}
         </div>
       </div>
       <div className="portfolio-history-summary-grid grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-1.5 mb-2">
-        <SummaryCard label="Realized P&L" value={formatCurrency(visibleSummary.realizedPnl)} color={pnlColor(visibleSummary.realizedPnl)} />
-        <SummaryCard label="Total Realized AY" value={formatPctValue(visibleSummary.totalRealizedIrr)} color={pnlColor(visibleSummary.totalRealizedIrr)} detail="Gross-Risk-weighted average of valid position Realized AY values. Each position uses simple annualization of realized P&L over actual days held." />
+        <SummaryCard label={visibleSummary.resolvedTrades < visibleTrades.length ? `Known realized P&L (${visibleSummary.resolvedTrades}/${visibleTrades.length})` : "Realized P&L"} value={formatCurrency(visibleSummary.realizedPnl)} color={pnlColor(visibleSummary.realizedPnl)} />
+        <SummaryCard label="Total Realized AY" value={formatPctValue(visibleSummary.totalRealizedIrr)} color={pnlColor(visibleSummary.totalRealizedIrr)} detail="Realized sales use their allocated original gross risk and calendar days from put entry to sale. Eligible returns are weighted by the gross risk they represent." />
         <SummaryCard label="Blended Capture" value={formatPctValue(visibleSummary.blendedCapture)} color={pnlColor(visibleSummary.blendedCapture)} />
         <SummaryCard label="Total Historical Notional" value={formatCurrency(visibleSummary.totalHistoricalNotional, 0)} detail="Cumulative canonical Gross Risk across the currently visible closed and historical positions." />
+        {shareMetrics ? <>
+          <SummaryCard label="Remaining share basis" value={formatCurrency(shares.basis)} detail={`Economic basis of remaining assigned shares. ${shares.unknown} unreconciled lots.`} />
+          <SummaryCard label={shares.stale ? "Share value · stale" : shares.unknown || shares.covered < shares.held ? "Share value · incomplete" : "Share market value"} value={formatCurrency(shares.marketValue)} detail={`${shares.covered}/${shares.held} held lots marked · ${shares.stale} stale · ${shares.unknown} unconfirmed.`} />
+          <SummaryCard label="Share unrealized P&L" value={formatCurrency(shares.unrealized)} color={pnlColor(shares.unrealized)} />
+          <SummaryCard label="Assigned combined P&L" value={formatCurrency(shares.combined)} color={pnlColor(shares.combined)} detail="Realized share sales plus remaining unrealized P&L, including allocated net put premium. Price returns exclude dividends." />
+        </> : <>
         <SummaryCard label="Resolved Trades" value={String(visibleSummary.resolvedTrades)} />
         <SummaryCard label="Avg. Days Held" value={formatAverageDays(visibleSummary.averageDaysHeld)} />
         <SummaryCard label="Wtd. Avg. Entry Delta" value={formatDelta(visibleSummary.weightedAverageEntryDelta)} detail={visibleSummary.entryDeltaCoverage == null ? 'Entry Delta coverage is unavailable.' : `Based on ${(visibleSummary.entryDeltaCoverage * 100).toFixed(1)}% of historical Gross Risk with known Entry Delta.`} />
         <SummaryCard label="Wtd. Avg. Entry IV" value={formatPercentPoints(visibleSummary.weightedAverageEntryIv, 1)} detail={visibleSummary.entryIvCoverage == null ? 'Entry IV coverage is unavailable.' : `Based on ${(visibleSummary.entryIvCoverage * 100).toFixed(1)}% of historical Gross Risk with known Entry IV.`} />
+        </>}
       </div>
       <div className="portfolio-history-outcome-bar mb-2 flex h-2 overflow-hidden rounded-full" style={{ backgroundColor: 'var(--surface-alt)' }} title={`Expired Worthless ${visibleSummary.counts.expired_worthless} · Closed ${visibleSummary.counts.closed} · Expired ITM ${visibleSummary.counts.expired_itm} · Assigned ${visibleSummary.counts.assigned}`}>
         {(['expired_worthless', 'closed', 'expired_itm', 'assigned'] as const).map((outcome, index) => <div key={outcome} style={{ width: `${visibleSummary.percentages[outcome] * 100}%`, backgroundColor: ['var(--green)', 'var(--accent)', 'var(--red)', 'var(--orange)'][index] }} />)}
@@ -3181,7 +3247,7 @@ function ArchiveHistorySection({
           {(groupMode === 'none' || !collapsed) && group.trades.map(trade => {
           return (
             <>
-            <MobileHistoryTradeRow key={`history-${trade.id}`} trade={trade} resolving={resolvingIds.has(isPortfolioContractPosition(trade) ? trade.lots[0].id : trade.id)} onRetryResolve={onRetryResolve} onManualExpirationClose={onManualExpirationClose} onRequestWorthlessConfirmation={onRequestWorthlessConfirmation} onEdit={onEdit} onDelete={onDelete} optionsNavigationState={optionsNavigationState} onOptionsNavigate={onOptionsNavigate} />
+            <MobileHistoryTradeRow key={`history-${trade.id}`} trade={trade} resolving={resolvingIds.has(isPortfolioContractPosition(trade) ? trade.lots[0].id : trade.id)} onRetryResolve={onRetryResolve} onManualExpirationClose={onManualExpirationClose} onRequestWorthlessConfirmation={onRequestWorthlessConfirmation} onManageAssignment={onManageAssignment} onEdit={onEdit} onDelete={onDelete} optionsNavigationState={optionsNavigationState} onOptionsNavigate={onOptionsNavigate} />
             {/*
               <div className="flex items-start justify-between gap-3">
                 <div>
@@ -3271,13 +3337,15 @@ function ArchiveHistorySection({
                 const position = isPortfolioContractPosition(trade) ? trade : null;
                 const multiLot = (position?.lotCount ?? 1) > 1;
                 const lifecycleTrade = position?.lots[0] ?? trade;
-                const pending = !multiLot && (lifecycleTrade.status === 'expired_price_pending' || lifecycleTrade.resolutionType === 'expired_price_pending');
+                const pending = !multiLot && lifecycleTrade.status === 'expired_price_pending';
                 const canEnterExpirationPrice = pending;
                 const canCorrectExpirationClose = !multiLot && lifecycleTrade.status === 'expired' && !pending;
                 const canConfirmWorthless = !multiLot && isManualWorthlessConfirmationEligible(lifecycleTrade);
+                const canManageAssignment = !multiLot && (lifecycleTrade.status === 'assigned' || lifecycleTrade.resolutionType === 'expired_itm' || pending);
+                const shareTotals = summarizeAssignedHoldings(position?.lots ?? [trade]);
                 const resolving = resolvingIds.has(lifecycleTrade.id);
                 const realizedPnl = getArchivedRealizedPnl(trade);
-                const percentCaptured = getArchivedPercentCaptured(trade);
+                const percentCaptured = historyPercentCaptured(trade);
                 const realizedIrr = historyRealizedIrr(trade);
                 return (
                   <tr key={trade.id} title={`${trade.ticker} ${formatCurrency(trade.strike)} Put\nEntry: ${position ? formatPositionEntryDate(position) : formatHistoryDate(trade.soldDate)}\nResolved: ${position ? formatPositionResolvedDate(position) : formatHistoryDate(trade.closeDate ?? trade.resolvedDate ?? trade.expiration)}\nDays held: ${formatDays(historyDaysHeld(trade))}\nSold: ${formatHistoricalOptionPrice(trade.soldPrice)}\nUnderlying @ Resolution: ${formatCurrency(historyPriceAtExpiration(trade))}\nPremium: ${formatCurrency(getArchivedPremium(trade))}\nRealized P&L: ${formatCurrency(realizedPnl)}\nRealized AY: ${formatPctValue(realizedIrr)}\nCaptured: ${formatPctValue(percentCaptured)}\nNY: ${formatPctValue(historyEntryNominalYield(trade))}\nVIX @ Entry: ${isFiniteNumber(historyEntryVix(trade)) ? historyEntryVix(trade)!.toFixed(2) : DASH}\nEntry IV: ${formatPercentPoints(historyEntryIv(trade), 1)}\nOutcome: ${getArchiveOutcomeLabel(trade)}`} style={{ borderBottom: '1px solid var(--border)', backgroundColor: index % 2 ? 'var(--row-alt)' : 'transparent' }}>
@@ -3302,6 +3370,7 @@ function ArchiveHistorySection({
                       <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none" title={trade.resolutionWarning ?? getArchiveOutcomeLabel(trade)} style={{ color: getArchiveOutcomeColor(trade), backgroundColor: 'var(--surface-alt)', border: '1px solid var(--border)' }}>
                         {getArchiveOutcomeLabel(trade)}
                       </span>
+                      {shareTotals.count > 0 && <span className="ml-1.5 text-[10px] font-mono" style={{ color: pnlColor(shareTotals.combined) }}>Assigned combined {formatCurrency(shareTotals.combined)}</span>}
                       {trade.resolutionWarning && <span className="ml-1 inline-block max-w-[260px] truncate align-middle text-[10px]" style={{ color: 'var(--text-dim)' }}>{trade.resolutionWarning}</span>}
                     </td>
                     <td className="px-2 py-1 whitespace-nowrap">
@@ -3314,6 +3383,7 @@ function ArchiveHistorySection({
                         {canConfirmWorthless && (
                           <button type="button" onClick={() => onRequestWorthlessConfirmation(lifecycleTrade)} className="h-7 rounded px-2 text-[11px] leading-none" style={{ backgroundColor: 'var(--surface-alt)', color: 'var(--text)', border: '1px solid var(--border)' }}>Confirm Worthless</button>
                         )}
+                        {canManageAssignment && <button type="button" onClick={() => onManageAssignment(lifecycleTrade)} className="h-7 rounded px-2 text-[11px] leading-none" style={{ backgroundColor: 'var(--accent-bg)', color: 'var(--accent-light)', border: '1px solid var(--accent-border)' }}>{lifecycleTrade.assignment ? 'Manage Shares' : 'Confirm Assignment'}</button>}
                         {canEnterExpirationPrice && (
                           <button type="button" onClick={() => onManualExpirationClose(lifecycleTrade)} className="h-7 rounded px-2 text-[11px] leading-none" title="Enter the underlying price at expiration" style={{ backgroundColor: 'var(--surface-alt)', color: 'var(--text)', border: '1px solid var(--border)' }}>Enter Exp. Price</button>
                         )}

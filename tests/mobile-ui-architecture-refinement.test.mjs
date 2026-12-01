@@ -54,7 +54,7 @@ test('portrait Portfolio exposes the exact eight-metric headline and one direct 
     assert.match(portrait, new RegExp(`\\['${label}'`));
   }
   assert.doesNotMatch(portrait, /\['Net Risk'/);
-  assert.match(portrait, /aria-label="Refresh open trades"[\s\S]*?<RefreshCw/);
+  assert.match(portrait, /aria-label=\{refreshableAssignedTrades.length \? 'Refresh market marks' : 'Refresh open trades'\}[\s\S]*?<RefreshCw/);
   assert.match(portrait, /aria-label="Portfolio actions"[\s\S]*?<MoreHorizontal/);
 
   const actionsStart = portrait.indexOf('{mobileActionsOpen &&');

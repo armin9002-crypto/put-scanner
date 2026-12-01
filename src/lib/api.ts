@@ -50,7 +50,12 @@ export interface BatchPriceRequestResult {
   staleFallbackUsed: boolean;
   fetchedAt: number;
   cacheSource: 'memory' | 'persistent' | 'network' | 'stale-fallback';
+  /** Tickers actually returned by this network response, never cache-merged rows. */
+  networkTickers?: ReadonlySet<string>;
 }
+
+// All consumers of a deduplicated batch receive the same data object.
+const networkBatchMembers = new WeakMap<BatchPriceData, ReadonlySet<string>>();
 
 export async function fetchBatchPricesResult(tickers: string[], options: { mode?: RefreshMode; signal?: AbortSignal } = {}): Promise<BatchPriceRequestResult> {
   const normalizedTickers = [...new Set(tickers.map(ticker => ticker.trim().toUpperCase()).filter(Boolean))];
@@ -82,10 +87,19 @@ export async function fetchBatchPricesResult(tickers: string[], options: { mode?
       }
       const data = await res.json();
       if (data.error) throw new Error(data.error);
-      return { ...existingBatch, ...data };
+      const merged = { ...existingBatch, ...data };
+      networkBatchMembers.set(merged, new Set(Object.keys(data)));
+      return merged;
     },
   });
-  return { data: result.data, freshness: result.meta.freshness, staleFallbackUsed: result.meta.staleFallbackUsed, fetchedAt: result.meta.fetchedAt, cacheSource: result.meta.source };
+  return {
+    data: result.data,
+    freshness: result.meta.freshness,
+    staleFallbackUsed: result.meta.staleFallbackUsed,
+    fetchedAt: result.meta.fetchedAt,
+    cacheSource: result.meta.source,
+    networkTickers: networkBatchMembers.get(result.data),
+  };
 }
 
 export async function fetchBatchPrices(tickers: string[], options: { mode?: RefreshMode; signal?: AbortSignal } = {}): Promise<BatchPriceData> {

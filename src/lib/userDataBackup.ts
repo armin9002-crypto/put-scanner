@@ -9,6 +9,7 @@ import {
 import {
   createPortfolioStorageEnvelope,
   migratePortfolioState,
+  portfolioSchemaVersion,
   PORTFOLIO_STORAGE_KEY,
   readPortfolioTrades,
   serializePortfolioStorageEnvelope,
@@ -60,7 +61,7 @@ export interface PutScannerBackup {
   exportedAt: string;
   appVersion: string;
   data: {
-    portfolio: BackupNamespace<DurablePortfolioTrade[]>;
+    portfolio: DurableStateEnvelope<DurablePortfolioTrade[], 1 | 2>;
     watchlist: BackupNamespace<DurableWatchlistItem[]>;
     preferences: DurablePreferencesEnvelopeV1;
   };
@@ -97,8 +98,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function validatePortfolio(value: unknown, context: string): DurablePortfolioTrade[] {
-  const migrated = migratePortfolioState(1, value);
+function validatePortfolio(value: unknown, context: string, version = 1): DurablePortfolioTrade[] {
+  const migrated = migratePortfolioState(version, value);
   if (migrated.status !== 'ok') {
     throw new UserDataBackupError(migrated.status === 'error' ? `${context}: ${migrated.error}` : `${context} has an unsupported schema.`);
   }
@@ -146,7 +147,7 @@ export function createPutScannerBackup(
     appVersion: options.appVersion?.trim() || '0.0.0',
     data: {
       portfolio: {
-        schemaVersion: 1,
+        schemaVersion: portfolioSchemaVersion(portfolioRead.status === 'ok' ? portfolioRead.data : []),
         updatedAt: portfolioRead.status === 'ok' ? portfolioRead.updatedAt : null,
         revision: portfolioRead.status === 'ok' ? portfolioRead.revision : 0,
         data: portfolioRead.status === 'ok' ? toDurablePortfolioState(portfolioRead.data) : [],
@@ -181,7 +182,7 @@ export function createPutScannerBackupFromCloudState(
     appVersion: options.appVersion?.trim() || '0.0.0',
     data: {
       portfolio: {
-        schemaVersion: 1,
+        schemaVersion: cloud.portfolio.schemaVersion,
         updatedAt: cloud.portfolio.updatedAt,
         revision: cloud.portfolio.revision,
         data: cloud.portfolio.payload.data,
@@ -245,7 +246,7 @@ export function validatePutScannerBackup(value: unknown): PutScannerBackup {
 
   if (!isRecord(value.data.portfolio)) throw new UserDataBackupError('data.portfolio envelope is missing.');
   if (!isRecord(value.data.watchlist)) throw new UserDataBackupError('data.watchlist envelope is missing.');
-  if (value.data.portfolio.schemaVersion !== 1) throw new UserDataBackupError('data.portfolio schema version is unsupported.');
+  if (value.data.portfolio.schemaVersion !== 1 && value.data.portfolio.schemaVersion !== 2) throw new UserDataBackupError('data.portfolio schema version is unsupported.');
   if (value.data.watchlist.schemaVersion !== 1) throw new UserDataBackupError('data.watchlist schema version is unsupported.');
   if (typeof value.data.portfolio.revision !== 'number' || typeof value.data.watchlist.revision !== 'number') {
     throw new UserDataBackupError('Backup namespace revision metadata is invalid.');
@@ -255,7 +256,7 @@ export function validatePutScannerBackup(value: unknown): PutScannerBackup {
   let preferences: DurablePreferencesEnvelopeV1;
   try {
     portfolio = createPortfolioStorageEnvelope(
-      validatePortfolio(value.data.portfolio.data, 'data.portfolio.data'),
+      validatePortfolio(value.data.portfolio.data, 'data.portfolio.data', value.data.portfolio.schemaVersion),
       {
         updatedAt: value.data.portfolio.updatedAt as string | null,
         revision: Number(value.data.portfolio.revision),
@@ -281,7 +282,7 @@ export function validatePutScannerBackup(value: unknown): PutScannerBackup {
     appVersion: value.appVersion,
     data: {
       portfolio: {
-        schemaVersion: 1,
+        schemaVersion: portfolio.schemaVersion,
         updatedAt: portfolio.updatedAt,
         revision: portfolio.revision,
         data: portfolio.data,

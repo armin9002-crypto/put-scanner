@@ -1,5 +1,6 @@
 import { createContext, useContext } from 'react';
 import type { DurablePortfolioTrade } from '../portfolioStorage.ts';
+import type { PortfolioAssignment } from '../portfolioAssignment.ts';
 import type { PutScannerBackup } from '../userDataBackup.ts';
 import type { CloudNamespace, CloudStateSet } from './types.ts';
 
@@ -42,6 +43,7 @@ export type HistoricalPortfolioImportCommitResult =
 
 export interface AccountStateContextValue extends AccountStateSnapshot {
   canWrite: boolean;
+  savePortfolioAssignment(original: DurablePortfolioTrade, contracts: number, assignment: PortfolioAssignment): Promise<void>;
   reload(): Promise<AccountStateActionResult>;
   restoreBackup(backup: PutScannerBackup): Promise<AccountStateActionResult>;
   commitHistoricalPortfolioImport(request: HistoricalPortfolioImportCommitRequest): Promise<HistoricalPortfolioImportCommitResult>;
@@ -73,6 +75,7 @@ export const DEFAULT_ACCOUNT_STATE_SNAPSHOT: AccountStateSnapshot = {
 export const AccountStateContext = createContext<AccountStateContextValue>({
   ...DEFAULT_ACCOUNT_STATE_SNAPSHOT,
   canWrite: false,
+  savePortfolioAssignment: async () => { throw new Error('Sign in to record an assignment.'); },
   reload: unavailableAction,
   restoreBackup: unavailableAction,
   commitHistoricalPortfolioImport: unavailableHistoricalImport,

@@ -425,11 +425,12 @@ test('Portfolio route entry performs one guarded refresh without rerender or pre
   assert.match(autoRefresh, /if \(autoRefreshStartedRef\.current\) return/);
   assert.match(autoRefresh, /autoRefreshStartedRef\.current = true/);
   assert.match(autoRefresh, /void handleRefreshOpenTrades\(\)/);
-  assert.match(autoRefresh, /\}, \[account\.phase, handleRefreshOpenTrades\]\);/);
+  assert.match(autoRefresh, /\}, \[account\.phase, account\.userId, handleRefreshOpenTrades\]\);/);
   assert.doesNotMatch(autoRefresh, /renderVersion|groupMode|markBasis|analytics|focus|resize|setInterval/);
   assert.match(refresh, /if \(quoteRefreshInFlightRef\.current\) return/);
   assert.match(refresh, /const open = sweepTrades\.filter\(trade => trade\.status === 'open' && !isExpiredUnresolvedOpenTrade\(trade\)\)/);
-  assert.ok(refresh.indexOf('if (open.length === 0)') < refresh.indexOf('fetchBatchPricesResult'), 'empty and expired-only portfolios return before market requests');
+  const noTargets = refresh.indexOf('if (open.length === 0 && assignedHoldings.length === 0)');
+  assert.ok(noTargets >= 0 && noTargets < refresh.indexOf('fetchBatchPricesResult'), 'empty and expired-only portfolios return before market requests');
   assert.match(page, /void handleRefreshOpenTrades\(\)/);
   assert.match(page, /void archiveExpiredOpenTrades\(inspected\)/);
   assert.match(page, /mergePortfolioLifecycleResults/);

@@ -44,6 +44,12 @@ const expectedColumns = [
   'Current Position Value', 'Current Gain / Loss', 'Current Percent Captured', 'Current Nominal Yield',
   'Current Annualized Yield', 'Distance to Strike', 'Distance to Breakeven', 'Availability Status',
   'Market Data Refreshed At', 'Provider Market At', 'Provider Quote At', 'Cache Timestamp', 'Timestamp Source',
+  'Originating Entry Lot ID', 'Prior Resolution Status', 'Prior Resolution Contracts', 'Prior Resolution Date',
+  'Prior Recorded Realized P&L', 'Assignment Ownership', 'Assignment Date', 'Shares Acquired', 'Gross Acquisition Cost',
+  'Acquisition Fees', 'Economic Basis', 'Economic Basis per Acquired Share', 'Basis Confirmed Through',
+  'Shares Remaining', 'Remaining Economic Basis', 'Assigned Share Price', 'Share Quote Observed At',
+  'Share Quote Basis Date', 'Share Mark Status', 'Remaining Market Value', 'Unrealized Strategy P&L',
+  'Combined Strategy P&L', 'Share Sales and Splits (JSON)',
 ];
 
 function trade(overrides = {}) {
@@ -155,7 +161,7 @@ test('historical CSV exports one row per canonical lot with the exact ordered sc
   assert.deepEqual([closed[column('Status')], closed[column('Outcome')], closed[column('Close Date')], closed[column('Close price')], closed[column('Underlying Price at Expiration / Contract Close')]], ['Closed / Bought Back', 'Closed Manually', '2025-06-10', 0.5, 72]);
   assert.deepEqual([assigned[column('Status')], assigned[column('Outcome')], assigned[column('Close Date')]], ['Resolved', 'Assigned', '2025-08-01']);
   for (const resolved of [expired, closed, assigned]) {
-    assert.equal(resolved.slice(column('Current Underlying Price')).every(value => value == null), true, 'resolved lots fail closed for every current-market field');
+    assert.equal(resolved.slice(column('Current Underlying Price'), column('Originating Entry Lot ID')).every(value => value == null), true, 'resolved lots fail closed for every option-market field');
   }
 });
 
@@ -185,7 +191,7 @@ test('historical CSV reuses canonical entry, realized, and selected-mark calcula
   assert.equal(open[column('Distance to Breakeven')], calculateDistanceToBreakeven(lots[0]) * 100);
   assert.equal(open[column('Volume')], 0, 'a real numeric zero remains zero');
   assert.equal(open[column('Last Trade Date')], '2026-09-04T19:45:00.000Z');
-  assert.deepEqual(open.slice(column('Availability Status')), ['live', '2026-09-04T20:00:00.000Z', '2026-09-04T19:59:00.000Z', '2026-09-04T19:58:00.000Z', '2026-09-04T20:00:30.000Z', 'provider_quote']);
+  assert.deepEqual(open.slice(column('Availability Status'), column('Originating Entry Lot ID')), ['live', '2026-09-04T20:00:00.000Z', '2026-09-04T19:59:00.000Z', '2026-09-04T19:58:00.000Z', '2026-09-04T20:00:30.000Z', 'provider_quote']);
 
   assert.equal(expired[column('Final Option Value')], historyFinalValue(lots[2]));
   assert.equal(expired[column('Realized P&L')], historyRealizedPnl(lots[2]));

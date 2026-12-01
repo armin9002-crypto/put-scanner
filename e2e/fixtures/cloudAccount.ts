@@ -15,7 +15,7 @@ const CLOUD_TIMESTAMP = '2026-08-29T12:00:00.000Z';
 type FixtureRow = {
   user_id: string;
   namespace: 'portfolio' | 'watchlist' | 'preferences';
-  schema_version: 1;
+  schema_version: 1 | 2;
   payload: { data: unknown };
   revision: number;
   created_at: string;
@@ -55,8 +55,9 @@ function durableWatchlist(value: unknown[]): unknown[] {
 }
 
 function makeRows(fixture: DeterministicCloudFixture): FixtureRow[] {
+  const hasAssignment = fixture.portfolio.some(lot => lot && typeof lot === 'object' && ('assignment' in lot || 'sourceLotId' in lot));
   return [
-    { user_id: VISUAL_ACCOUNT_USER_ID, namespace: 'portfolio', schema_version: 1, payload: { data: durablePortfolio(fixture.portfolio) }, revision: 10, created_at: CLOUD_TIMESTAMP, updated_at: CLOUD_TIMESTAMP },
+    { user_id: VISUAL_ACCOUNT_USER_ID, namespace: 'portfolio', schema_version: hasAssignment ? 2 : 1, payload: { data: durablePortfolio(fixture.portfolio) }, revision: 10, created_at: CLOUD_TIMESTAMP, updated_at: CLOUD_TIMESTAMP },
     { user_id: VISUAL_ACCOUNT_USER_ID, namespace: 'watchlist', schema_version: 1, payload: { data: durableWatchlist(fixture.watchlist) }, revision: 10, created_at: CLOUD_TIMESTAMP, updated_at: CLOUD_TIMESTAMP },
     { user_id: VISUAL_ACCOUNT_USER_ID, namespace: 'preferences', schema_version: 1, payload: { data: fixture.preferences ?? {} }, revision: 10, created_at: CLOUD_TIMESTAMP, updated_at: CLOUD_TIMESTAMP },
   ];
@@ -123,10 +124,15 @@ export async function installDeterministicCloudAccount(
       if (request.method() === 'POST') return respond(route, rows, 201);
       if (request.method() === 'PATCH') {
         const row = rows.find(candidate => candidate.namespace === namespaceFilter);
-        if (!row) return respond(route, [], 200);
+        if (!row || url.searchParams.get('revision') !== `eq.${row.revision}`
+          || url.searchParams.get('user_id') !== `eq.${row.user_id}`) return respond(route, [], 200);
         try {
           const body = JSON.parse(request.postData() || '{}') as { schema_version?: number; payload?: { data: unknown } };
-          if (body.schema_version === 1 && body.payload) row.payload = body.payload;
+          if ((body.schema_version !== 1 && !(row.namespace === 'portfolio' && body.schema_version === 2)) || !body.payload) {
+            return respond(route, { error: 'Invalid fixture namespace document.' }, 400);
+          }
+          row.schema_version = body.schema_version;
+          row.payload = body.payload;
         } catch {
           return respond(route, { error: 'Invalid visual cloud update.' }, 400);
         }

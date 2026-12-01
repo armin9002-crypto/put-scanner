@@ -67,6 +67,7 @@ function accountFixture(state: string, signedOut: boolean): AccountStateContextV
     canWrite: phase === 'ready' || phase === 'saving',
     reload: unavailable,
     restoreBackup: unavailable,
+    savePortfolioAssignment: async () => { throw new Error('Fixture account is read-only.'); },
     commitHistoricalPortfolioImport: unavailable,
   };
 }

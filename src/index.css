@@ -6722,3 +6722,53 @@ details[open] > summary > .lucide-chevron-down { transform: rotate(180deg); }
     padding-block: 0.75rem;
   }
 }
+
+@media (min-width: 768px) {
+  .portfolio-history-controls:has(select[aria-label="History summary metrics"]),
+  .portfolio-history-controls:has(select[aria-label="Assigned ownership state"]) {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .portfolio-history-controls:has(select) .portfolio-history-etf-status:not(.has-status) { display: none; }
+}
+@media (max-width: 767px) {
+  .portfolio-history-controls > select { min-height: 2.75rem; font-size: max(16px, var(--font-control)); }
+}
+
+/* History assignment editor. The form scrolls independently of its actions. */
+.assignment-backdrop { position:fixed; inset:0; z-index:145; display:grid; place-items:center; padding:1rem; background:rgb(0 0 0 / .62); }
+.assignment-panel { display:flex; flex-direction:column; width:min(38rem,100%); max-height:92dvh; color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:.85rem; box-shadow:var(--shadow); outline:none; }
+.assignment-panel header, .assignment-panel footer, .assignment-events-heading { display:flex; align-items:center; justify-content:space-between; gap:.75rem; }
+.assignment-panel header, .assignment-panel footer { flex:none; padding:.7rem 1rem; }
+.assignment-panel header { border-bottom:1px solid var(--border); }
+.assignment-panel h2 { font-weight:650; font-size:calc(1rem * var(--ui-text-scale)); }
+.assignment-panel h3 { font-weight:650; font-size:calc(.85rem * var(--ui-text-scale)); }
+.assignment-panel p { font-size:calc(.72rem * var(--ui-text-scale)); line-height:1.45; color:var(--text-muted); }
+.assignment-body { min-height:0; overflow-y:auto; overscroll-behavior:contain; padding:.85rem 1rem; }
+.assignment-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.65rem; margin:.6rem 0; }
+.assignment-field { min-width:0; display:grid; gap:.22rem; font-size:calc(.68rem * var(--ui-text-scale)); color:var(--text-muted); }
+.assignment-field input { min-width:0; width:100%; border:1px solid var(--border); border-radius:.4rem; background:var(--input-bg); color:var(--text); padding:.4rem .5rem; color-scheme:var(--input-scheme); font-size:calc(.82rem * var(--ui-text-scale)); font-variant-numeric:tabular-nums; }
+.assignment-panel button { min-height:2rem; padding:.25rem .55rem; border-radius:.4rem; font-size:calc(.75rem * var(--ui-text-scale)); }
+.assignment-panel button:disabled { opacity:.55; }
+.assignment-panel .assignment-link { padding-left:0; color:var(--accent-light); text-align:left; }
+.assignment-events-heading { margin-top:.7rem; padding-top:.55rem; border-top:1px solid var(--border); }
+.assignment-events-heading div { display:flex; gap:.35rem; }
+.assignment-events-heading button { display:inline-flex; align-items:center; gap:.2rem; border:1px solid var(--border); }
+.assignment-event { min-width:0; padding:.25rem .65rem; margin:.5rem 0; border:1px solid var(--border); border-radius:.5rem; }
+.assignment-event legend { padding:0 .2rem; font-size:calc(.73rem * var(--ui-text-scale)); }
+.assignment-economics { margin-top:.65rem; padding:.65rem; border-radius:.5rem; background:var(--surface-alt); }
+.assignment-economics dl { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.45rem; margin:.5rem 0; }
+.assignment-economics dt { font-size:calc(.66rem * var(--ui-text-scale)); color:var(--text-muted); }
+.assignment-economics dd { font:600 calc(.82rem * var(--ui-text-scale))/1.45 ui-monospace,monospace; }
+.assignment-panel .assignment-error { margin-top:.5rem; color:var(--red); }
+.assignment-panel footer { justify-content:flex-end; border-top:1px solid var(--border); }
+.assignment-panel footer button:last-child { background:var(--accent); color:var(--accent-contrast); font-weight:600; }
+@media(max-width:639px) {
+  .assignment-backdrop { padding:0; align-items:end; }
+  .assignment-panel { max-height:95dvh; width:100%; border-radius:.85rem .85rem 0 0; }
+  .assignment-panel footer { padding-bottom:max(.7rem,env(safe-area-inset-bottom)); }
+  .assignment-grid,.assignment-economics dl { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .assignment-field input { min-height:2.75rem; font-size:max(16px,calc(16px * var(--ui-text-scale))); }
+  .assignment-panel button { min-height:2.75rem; }
+}

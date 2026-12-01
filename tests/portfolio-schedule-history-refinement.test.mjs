@@ -93,11 +93,11 @@ test('History defaults grouped views collapsed and keeps the requested headline 
   const source = await read('src/pages/PortfolioPage.tsx');
   assert.match(source, /collapsedHistoryGroups\[historyGroupKey\(group\)\] \?\? true/);
   assert.match(source, /const isHistoryGroupCollapsed/);
-  const cards = source.slice(source.indexOf('portfolio-history-summary-grid'), source.indexOf('portfolio-history-summary-grid') + 3000);
+  const cards = source.slice(source.indexOf('portfolio-history-summary-grid'), source.indexOf('portfolio-history-outcome-bar'));
   const labels = ['Realized P&L', 'Total Realized AY', 'Blended Capture', 'Total Historical Notional', 'Resolved Trades', 'Avg. Days Held', 'Wtd. Avg. Entry Delta', 'Wtd. Avg. Entry IV'];
   let previous = -1;
   for (const label of labels) {
-    const next = cards.indexOf(`label="${label}"`);
+    const next = cards.indexOf(`"${label}"`);
     assert.ok(next > previous, `${label} follows the requested order`);
     previous = next;
   }

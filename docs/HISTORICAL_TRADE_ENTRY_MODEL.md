@@ -60,7 +60,21 @@ Close Price and Close Date are required. Close Date is the realized exit date, i
 
 ### Assigned (Confirmed)
 
-Assigned records only an event the user confirms. Existing assignment economics are preserved when unrelated fields change. Put Scanner does not infer assignment from moneyness and does not invent stock-position proceeds or cost basis.
+A legacy Assigned record confirms the option event. Its ownership and disposition remain **unconfirmed** until the user reconciles it against broker records in History. Expired ITM remains a distinct inferred outcome. Both records can be reviewed using **Confirm assignment**. An outstanding put can be assigned early through its entry editor.
+
+Confirm the assignment date, whole assigned contract count, actual acquired shares, gross cash acquisition cost, fees, and the date through which sales and splits have been reconciled. The standard-delivery shortcut fills 100 shares per contract at strike only when explicitly selected. Use actual stock and cash figures for a verified share-only delivery. Mixed or unverified deliverables require broker reconciliation before entry.
+
+Partial assignment splits one independent entry in a single revision. The assigned slice retains the original ID, contract identity, entry snapshot, and pre-assignment resolution evidence. A linked remainder keeps its recorded outcome, entry price and proportionate quantity-dependent values. Unknown legacy proceeds cannot be allocated to that remainder. Original source quantity and status describe the scope of retained evidence. Reducing the assigned quantity creates a remainder under that source status. To assign more contracts later, select the remaining entry. Changes to the assignment date, confirmed economics, sales or splits go through **Manage shares**.
+
+#### Share economics and corporate actions
+
+Allocated net premium equals full-precision sold price times 100 times assigned contracts. Economic basis equals actual gross acquisition cost plus acquisition fees minus allocated premium. It is a strategy measure and may differ from brokerage tax basis. For each sale, allocate remaining economic basis in proportion to shares disposed, subtract sale fees from proceeds, and recognize the difference once. A confirmed holding with no dispositions has zero realized share P&L. Remaining value uses a compatible observed share price. Unrealized P&L equals value less remaining basis. Combined P&L adds realized and unrealized P&L. On final sale the remaining value, basis and unrealized P&L are zero without a quote. These price returns exclude distributions.
+
+Enter ordinary splits in actual execution order, including the order of same-day events. The new-to-old ratio changes the share balance and per-share basis while preserving total remaining basis and deployed capital. A reverse split can leave fractional shares. Record any actual cash-in-lieu sale separately with its execution price and fees. Original option terms remain historical. No split or equity purchase is inferred from price movement.
+
+The batched underlying feed lacks validated corporate-action coverage. A quote must have its own observation timestamp and a market date on or after the latest recorded event and on or before the broker-confirmed basis date. Review events and advance **Basis confirmed through** to cover a newer quote. On missing or incompatible evidence the model withholds market value and dependent P&L. Compatible retained quotes show their original observation and stale status. An incomplete assigned summary displays unavailable totals and mark coverage in the share-value detail. A share quote never becomes a historical resolution price.
+
+Confirmed holdings remain in their original History expiration cohort throughout. **Assigned**, **Holding**, **Partially sold**, and **Sold** filters select lot-level outcomes before contract grouping. The original option duration ends at confirmed assignment. Equity duration starts at assignment, and total investment duration starts at the put sale. The assigned editor shows both intervals, dated net proceeds and realized P&L. CSV includes durable lineage, raw sales and splits, and any available transient marks. Full-fidelity restore uses the account JSON backup.
 
 ## Historical Entry Delta
 

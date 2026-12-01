@@ -42,8 +42,23 @@ export default async function handler(req, res) {
   for (const item of results) {
     const response = item?.response?.[0];
     const meta = response?.meta || {};
-    const closes = (response?.indicators?.quote?.[0]?.close || []).map(normalizeFiniteNumber).filter(value => value != null);
-    const price = normalizePositiveNumber(meta.regularMarketPrice) ?? closes.at(-1) ?? null;
+    const rawCloses = response?.indicators?.quote?.[0]?.close || [];
+    const closes = rawCloses.map(normalizeFiniteNumber).filter(value => value != null);
+    const regularMarketPrice = normalizePositiveNumber(meta.regularMarketPrice);
+    const regularMarketTime = normalizeProviderTimestampSeconds(meta.regularMarketTime);
+    let latestClose = null;
+    let latestCloseTime = null;
+    for (let index = rawCloses.length - 1; index >= 0; index -= 1) {
+      const close = normalizePositiveNumber(rawCloses[index]);
+      if (close == null) continue;
+      latestClose = close;
+      latestCloseTime = normalizeProviderTimestampSeconds(response?.timestamp?.[index]);
+      break;
+    }
+    const price = regularMarketPrice ?? latestClose;
+    // Keep the price/time pair auditable. In particular, do not stamp a
+    // chart-close fallback with regularMarketTime from unrelated metadata.
+    const priceObservedAt = regularMarketPrice != null ? regularMarketTime : latestCloseTime;
     const previousClose = normalizePositiveNumber(meta.chartPreviousClose ?? meta.previousClose);
     const high52w = normalizePositiveNumber(meta.fiftyTwoWeekHigh);
     const low52w = normalizePositiveNumber(meta.fiftyTwoWeekLow);
@@ -65,7 +80,8 @@ export default async function handler(req, res) {
       posIn52wRange: price != null && high52w != null && low52w != null && high52w > low52w
         ? (price - low52w) / (high52w - low52w) * 100
         : null,
-      providerMarketTime: normalizeProviderTimestampSeconds(meta.regularMarketTime),
+      providerMarketTime: regularMarketTime,
+      priceObservedAt,
     };
   }
 

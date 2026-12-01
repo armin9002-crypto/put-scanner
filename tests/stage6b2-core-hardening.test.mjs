@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { canonicalOptionChainKey } from '../src/lib/optionChainRequests.ts';
-import { mergePortfolioLifecycleResults, mergePortfolioMarketRefresh } from '../src/lib/portfolioMarketRefresh.ts';
+import { applyTransientAssignedShareMark, hasRefreshableAssignedShares, mergePortfolioLifecycleResults, mergePortfolioMarketRefresh } from '../src/lib/portfolioMarketRefresh.ts';
 import { PORTFOLIO_CLOSE_POLICY, buildCloseCandidates, getPortfolioAttentionScore } from '../src/lib/portfolioPolicies.ts';
 import { readPortfolioTrades, writePortfolioTrades } from '../src/lib/portfolioStorage.ts';
 import { buildScreenerRows } from '../src/lib/screenerRows.ts';
@@ -119,6 +119,32 @@ test('Portfolio quote reconciliation preserves edits/deletions and writes zero d
   assert.equal(after.data[0].latestMarketData.optionBid, 0.8);
 });
 
+test('assigned-share refresh is explicitly eligible, retains failed marks, and cannot revive a liquidated lot', () => {
+  const assignment = {
+    date: '2026-10-01', acquiredShares: 100, grossCost: 5_000, acquisitionFees: 0,
+    basisConfirmedThrough: '2026-10-01', events: [],
+  };
+  const assigned = portfolioTrade({
+    status: 'assigned', soldDate: '2026-09-01', expiration: '2026-10-16', assignment,
+    latestMarketData: { assignmentMark: { price: 48, observedAt: '2026-10-20T15:00:00.000Z', basisDate: '2026-10-20', stale: false } },
+  });
+  assert.equal(hasRefreshableAssignedShares(assigned), true);
+  assert.equal(hasRefreshableAssignedShares(portfolioTrade({ status: 'assigned' })), false, 'legacy assigned records never infer a holding');
+
+  const failed = applyTransientAssignedShareMark(assigned, { price: null, observedAt: '2026-10-21T15:00:00.000Z', basisDate: '2026-10-21', stale: true });
+  assert.deepEqual(failed.latestMarketData.assignmentMark, { price: 48, observedAt: '2026-10-20T15:00:00.000Z', basisDate: '2026-10-20', stale: true });
+
+  const fresh = applyTransientAssignedShareMark(assigned, { price: 51, observedAt: '2026-10-21T15:00:00.000Z', basisDate: '2026-10-21', stale: false });
+  assert.deepEqual(fresh.latestMarketData.assignmentMark, { price: 51, observedAt: '2026-10-21T15:00:00.000Z', basisDate: '2026-10-21', stale: false });
+  const liquidated = {
+    ...assigned,
+    assignment: { ...assignment, basisConfirmedThrough: '2026-10-22', events: [{ kind: 'sale', date: '2026-10-22', shares: 100, price: 50, fees: 0 }] },
+    updatedAt: '2026-10-22T15:00:00.000Z',
+  };
+  assert.equal(hasRefreshableAssignedShares(liquidated), false);
+  assert.deepEqual(mergePortfolioMarketRefresh([liquidated], [fresh]), [liquidated]);
+});
+
 test('passive Portfolio lifecycle reconciliation never resurrects a deletion or overwrites a durable edit', () => {
   const removed = portfolioTrade({ id: 'removed' });
   const edited = portfolioTrade({ id: 'edited' });
@@ -200,6 +226,10 @@ test('page state guards expose retryable failures, supersession, canonical drawe
   assert.match(refreshSource, /mergePortfolioMarketRefresh/);
   assert.match(refreshSource, /quoteRefreshInFlightRef\.current/);
   assert.match(refreshSource, /quoteRefreshGenerationRef\.current/);
+  assert.match(refreshSource, /hasRefreshableAssignedShares/);
+  assert.match(refreshSource, /priceObservedAt/);
+  assert.match(refreshSource, /networkTickers/);
+  assert.match(refreshSource, /requestItems\.length > 0/);
   assert.match(watchlist, /AY Bid/);
   assert.match(screener, /AY Bid/);
 });

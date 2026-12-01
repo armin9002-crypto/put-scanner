@@ -13,10 +13,11 @@ import {
   canonicalHistoricalPremium,
   canonicalHistoricalRealizedPnl,
 } from './portfolioRealizedEconomics.ts';
+import { assignmentHoldingOutcome, deriveAssignedLotEconomics, getPortfolioAssignment } from './portfolioAssignment.ts';
 import { getSymbolMetadata, normalizeSymbolTicker } from '../../shared/symbolRegistry.js';
 import type { PortfolioTrade } from './portfolioStorage';
 
-export type HistoryOutcome = 'all' | 'expired_worthless' | 'closed' | 'expired_itm' | 'assigned';
+export type HistoryOutcome = 'all' | 'expired_worthless' | 'closed' | 'expired_itm' | 'assigned' | 'holding' | 'partially_sold' | 'sold' | 'unconfirmed';
 export type HistoryGroupMode = 'year' | 'expiration' | 'underlying' | 'none';
 export type RealizedPnlPeriod = 'month' | 'quarter' | 'year';
 export type HistoryInstrumentClass = 'etf' | 'stock' | 'unknown';
@@ -132,7 +133,7 @@ function derivedHistoricalPositionMetric(trade: PortfolioTrade, field: Historica
   return metrics && field in metrics ? metrics[field] : undefined;
 }
 
-export function historyOutcome(trade: PortfolioTrade): Exclude<HistoryOutcome, 'all'> | 'pending' {
+export function historyOutcome(trade: PortfolioTrade): 'closed' | 'assigned' | 'expired_worthless' | 'expired_itm' | 'pending' {
   if (trade.status === 'closed') return 'closed';
   if (trade.status === 'assigned') return 'assigned';
   if (trade.status === 'expired_price_pending' || trade.resolutionType === 'expired_price_pending') return 'pending';
@@ -148,7 +149,14 @@ export function historyOutcomeLabel(trade: PortfolioTrade): string {
     case 'pending': return 'Expiration Price Pending';
     case 'expired_itm': return 'Expired ITM / Assignment Likely';
     case 'expired_worthless': return 'Expired Worthless';
-    case 'assigned': return 'Assigned';
+    case 'assigned': {
+      switch (assignmentHoldingOutcome(trade)) {
+        case 'holding': return 'Assigned — Holding';
+        case 'partially_sold': return 'Assigned — Partially Sold';
+        case 'sold': return 'Assigned — Sold';
+        default: return 'Assigned — Ownership/Disposition Unconfirmed';
+      }
+    }
   }
 }
 
@@ -156,7 +164,7 @@ export function historyRealizedPnl(trade: PortfolioTrade): number | null {
   const derived = derivedHistoricalPositionMetric(trade, 'realizedPnl');
   if (derived !== undefined) return derived;
   const canonical = canonicalHistoricalRealizedPnl(trade);
-  if (canonical != null) return canonical;
+  if (canonical != null || trade.assignment) return canonical;
   if ((trade.status === 'expired' || trade.status === 'assigned') && Number.isFinite(trade.realizedPnl)) return trade.realizedPnl!;
   return null;
 }
@@ -174,6 +182,7 @@ export function historyGrossRisk(trade: PortfolioTrade): number | null {
 export function historyPercentCaptured(trade: PortfolioTrade): number | null {
   const derived = derivedHistoricalPositionMetric(trade, 'historicalPercentCaptured');
   if (derived !== undefined) return derived;
+  if (trade.status === 'assigned' && getPortfolioAssignment(trade)) return null;
   const premium = historyPremium(trade);
   const realizedPnl = historyRealizedPnl(trade);
   if (isFiniteNumber(premium) && premium > 0 && isFiniteNumber(realizedPnl)) return realizedPnl / premium;
@@ -196,6 +205,7 @@ export function historyDaysHeld(trade: PortfolioTrade): number | null {
 export function historyRealizedIrr(trade: PortfolioTrade): number | null {
   const derived = derivedHistoricalPositionMetric(trade, 'realizedIrr');
   if (derived !== undefined) return derived;
+  if (trade.assignment) return assignmentAnnualization(trade).value;
   const realizedPnl = historyRealizedPnl(trade);
   const grossRisk = historyGrossRisk(trade);
   const daysHeld = historyDaysHeld(trade);
@@ -283,6 +293,7 @@ export function calculateXirr(cashFlows: HistoryCashFlow[]): number | null {
 export function buildHistoryRealizedCashFlows(trades: PortfolioTrade[]): HistoryCashFlow[] | null {
   const cashFlows: HistoryCashFlow[] = [];
   for (const trade of trades) {
+    if (trade.assignment) return null; // This legacy single-terminal-cash-flow helper cannot represent multiple sales.
     const realizedPnl = historyRealizedPnl(trade);
     if (realizedPnl == null) continue;
     const netRisk = calculateNetCapitalAtRisk(trade);
@@ -296,8 +307,28 @@ export function buildHistoryRealizedCashFlows(trades: PortfolioTrade[]): History
   return cashFlows.length ? aggregateCashFlows(cashFlows) : null;
 }
 
+function assignmentAnnualization(trade: PortfolioTrade) {
+  const sales = deriveAssignedLotEconomics(trade, { mark: null })?.sales ?? [];
+  let weight = 0;
+  let total = 0;
+  for (const sale of sales) {
+    if (sale.annualizedReturn == null) continue;
+    weight += sale.allocatedGrossRisk;
+    total += sale.annualizedReturn * sale.allocatedGrossRisk;
+  }
+  return { weight, value: weight > 0 ? total / weight : null };
+}
+
 export function calculateHistoryTotalRealizedIrr(trades: PortfolioTrade[]): number | null {
-  return calculateGrossRiskWeightedHistoryMetric(trades, historyRealizedIrr).value;
+  let total = 0;
+  let weight = 0;
+  for (const trade of trades) {
+    const item = trade.assignment ? assignmentAnnualization(trade) : { value: historyRealizedIrr(trade), weight: historyGrossRisk(trade) };
+    if (item.value == null || item.weight == null || item.weight <= 0) continue;
+    total += item.value * item.weight;
+    weight += item.weight;
+  }
+  return weight > 0 ? total / weight : null;
 }
 
 function calculateWeightedHistoryMetric(
@@ -371,7 +402,9 @@ export function buildHistoryGroupAggregates(rows: PortfolioTrade[]): HistoryGrou
     const lots = (row as PortfolioTrade & { lots?: PortfolioTrade[] }).lots;
     return Array.isArray(lots) ? lots : [row];
   });
-  const realizedPnlValues = trades.map(historyRealizedPnl).filter(isFiniteNumber);
+  const realized = trades.map(historyRealizedPnl);
+  const realizedPnlValues = realized.filter(isFiniteNumber);
+  const missingAssignment = trades.some((trade, index) => trade.status === 'assigned' && realized[index] == null);
   const entryVix = calculateGrossRiskWeightedHistoryMetric(trades, historyEntryVix);
   const entryDelta = calculateHistoryWeightedEntryDelta(trades);
   const entryIv = calculateHistoryWeightedEntryIv(trades);
@@ -380,7 +413,7 @@ export function buildHistoryGroupAggregates(rows: PortfolioTrade[]): HistoryGrou
     contractCount: trades.reduce((sum, trade) => sum + trade.contracts, 0),
     grossRisk: trades.map(historyGrossRisk).filter(isFiniteNumber).reduce((sum, value) => sum + value, 0),
     premium: trades.map(historyPremium).filter(isFiniteNumber).reduce((sum, value) => sum + value, 0),
-    realizedPnl: realizedPnlValues.length > 0 ? realizedPnlValues.reduce((sum, value) => sum + value, 0) : null,
+    realizedPnl: !missingAssignment && realizedPnlValues.length > 0 ? realizedPnlValues.reduce((sum, value) => sum + value, 0) : null,
     weightedAverageDaysHeld: calculateGrossRiskWeightedHistoryMetric(trades, historyDaysHeld).value,
     weightedAverageNy: calculateGrossRiskWeightedHistoryMetric(trades, historyEntryNominalYield).value,
     weightedAverageAy: calculateGrossRiskWeightedHistoryMetric(trades, calculateOriginalAnnualizedYield).value,
@@ -390,7 +423,7 @@ export function buildHistoryGroupAggregates(rows: PortfolioTrade[]): HistoryGrou
     entryDeltaCoverage: entryDelta.coverage,
     weightedAverageEntryIv: entryIv.value,
     entryIvCoverage: entryIv.coverage,
-    weightedAverageRealizedIrr: calculateGrossRiskWeightedHistoryMetric(trades, historyRealizedIrr).value,
+    weightedAverageRealizedIrr: calculateHistoryTotalRealizedIrr(trades),
     weightedAveragePercentCaptured: calculateWeightedHistoryMetric(trades, historyPercentCaptured, historyPremium),
   };
 }
@@ -420,6 +453,7 @@ export function historyPriceAtExpiration(trade: PortfolioTrade): number | null {
 export function historyFinalValue(trade: PortfolioTrade): number | null {
   const derived = derivedHistoricalPositionMetric(trade, 'finalOptionValue');
   if (derived !== undefined) return derived;
+  if (trade.assignment) return null;
   const canonical = canonicalHistoricalFinalOptionValue(trade);
   if (canonical != null) return canonical;
   if (isFiniteNumber(trade.finalOptionValue)) return trade.finalOptionValue;
@@ -460,16 +494,19 @@ export function buildHistoryGroups(trades: PortfolioTrade[], mode: HistoryGroupM
 }
 
 export function filterHistoryTrades(trades: PortfolioTrade[], outcome: HistoryOutcome): PortfolioTrade[] {
-  return outcome === 'all' ? trades : trades.filter(trade => historyOutcome(trade) === outcome);
+  return outcome === 'all' ? trades : trades.filter(trade => historyOutcome(trade) === outcome || assignmentHoldingOutcome(trade) === outcome);
 }
 
 export function buildHistoryAnalytics(trades: PortfolioTrade[]) {
   const resolved = trades.map(trade => ({ trade, pnl: historyRealizedPnl(trade), premium: historyPremium(trade), days: historyDaysHeld(trade) })).filter(item => item.pnl != null);
   const realizedPnl = resolved.reduce((sum, item) => sum + item.pnl!, 0);
   const premiumCollected = resolved.reduce((sum, item) => sum + (item.premium ?? 0), 0);
+  const options = resolved.filter(item => !item.trade.assignment);
+  const optionCapture = calculateBlendedCapture(options.reduce((sum, item) => sum + item.pnl!, 0),
+    options.reduce((sum, item) => sum + (item.premium ?? 0), 0));
   const dayValues = resolved.map(item => item.days).filter((value): value is number => value != null);
   const counts = { expired_worthless: 0, closed: 0, expired_itm: 0, assigned: 0 };
-  resolved.forEach(item => { const outcome = historyOutcome(item.trade); if (outcome in counts) counts[outcome as keyof typeof counts] += 1; });
+  trades.forEach(trade => { const outcome = historyOutcome(trade); if (outcome in counts) counts[outcome as keyof typeof counts] += 1; });
   const totalOutcomes = Object.values(counts).reduce((sum, value) => sum + value, 0);
   const originalAyItems = resolved.map(item => calculateOriginalAnnualizedYield(item.trade)).filter((value): value is number => value != null);
   const entryDelta = calculateHistoryWeightedEntryDelta(trades);
@@ -478,7 +515,7 @@ export function buildHistoryAnalytics(trades: PortfolioTrade[]) {
     resolvedTrades: resolved.length,
     realizedPnl: resolved.length ? realizedPnl : null,
     premiumCollected: resolved.length ? premiumCollected : null,
-    blendedCapture: calculateBlendedCapture(realizedPnl, premiumCollected),
+    blendedCapture: optionCapture,
     averageDaysHeld: dayValues.length ? dayValues.reduce((sum, value) => sum + value, 0) / dayValues.length : null,
     averageOriginalAy: originalAyItems.length ? originalAyItems.reduce((sum, value) => sum + value, 0) / originalAyItems.length : null,
     totalRealizedIrr: calculateHistoryTotalRealizedIrr(trades),
@@ -528,30 +565,31 @@ function expirationPeriodIdentity(expiration: string, period: RealizedPnlPeriod)
   };
 }
 
-/** Aggregates canonical realized economics strictly by contract expiration period. */
+/** Expiration cohorts retain option identity. Only completed share sales contribute to their P&L. */
 export function buildExpirationPeriodRealizedPnl(
-  trades: readonly PortfolioTrade[],
-  period: RealizedPnlPeriod,
+  trades: readonly PortfolioTrade[], period: RealizedPnlPeriod,
 ): ExpirationPeriodRealizedPnl[] {
-  const buckets = new Map<string, Omit<ExpirationPeriodRealizedPnl, 'captured' | 'trades' | 'premiumCollected'>>();
-  trades.forEach(trade => {
+  const buckets = new Map<string, { identity: ReturnType<typeof expirationPeriodIdentity>;
+    tradeCount: number; premium: number; pnl: number; optionPnl: number; optionPremium: number }>();
+  for (const trade of trades) {
+    if (!isIsoDate(trade.expiration) || (trade.assignment && !trade.assignment.events.some(event => event.kind === 'sale'))) continue;
     const pnl = historyRealizedPnl(trade);
-    if (pnl == null || !isIsoDate(trade.expiration)) return;
+    if (pnl == null) continue;
     const identity = expirationPeriodIdentity(trade.expiration, period);
-    const current = buckets.get(identity.periodKey) ?? { ...identity, tradeCount: 0, premium: 0, realizedPnl: 0 };
-    current.tradeCount += 1;
-    current.premium += historyPremium(trade) ?? 0;
-    current.realizedPnl += pnl;
-    buckets.set(identity.periodKey, current);
-  });
-  return [...buckets.values()]
-    .sort((left, right) => left.startDate.localeCompare(right.startDate))
-    .map(bucket => ({
-      ...bucket,
-      captured: calculateBlendedCapture(bucket.realizedPnl, bucket.premium),
-      trades: bucket.tradeCount,
-      premiumCollected: bucket.premium,
-    }));
+    const bucket = buckets.get(identity.periodKey) ?? { identity, tradeCount: 0, premium: 0, pnl: 0, optionPnl: 0, optionPremium: 0 };
+    const premium = historyPremium(trade) ?? 0;
+    bucket.tradeCount++;
+    bucket.premium += premium;
+    bucket.pnl += pnl;
+    if (!trade.assignment) {
+      bucket.optionPremium += premium;
+      bucket.optionPnl += pnl;
+    }
+    buckets.set(identity.periodKey, bucket);
+  }
+  return [...buckets.values()].sort((a, b) => a.identity.startDate.localeCompare(b.identity.startDate))
+    .map(b => ({ ...b.identity, tradeCount: b.tradeCount, trades: b.tradeCount, premium: b.premium,
+      premiumCollected: b.premium, realizedPnl: b.pnl, captured: calculateBlendedCapture(b.optionPnl, b.optionPremium) }));
 }
 
 export function buildRealizedHistoryChartScale(values: readonly (number | null | undefined)[]): RealizedPnlChartScale {

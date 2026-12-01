@@ -48,7 +48,7 @@ export function validateCloudNamespaceDocument<Namespace extends CloudNamespace>
       ? WATCHLIST_DURABLE_SCHEMA_VERSION
       : PREFERENCES_DURABLE_SCHEMA_VERSION;
 
-  if (!Number.isInteger(schemaVersion) || Number(schemaVersion) !== currentVersion) {
+  if (!(namespace === 'portfolio' && schemaVersion === 2) && schemaVersion !== currentVersion) {
     return validationError(
       'schema_unsupported',
       operation,
@@ -68,7 +68,7 @@ export function validateCloudNamespaceDocument<Namespace extends CloudNamespace>
   }
 
   if (namespace === 'portfolio') {
-    const migrated = migratePortfolioState(currentVersion, payload.data);
+    const migrated = migratePortfolioState(Number(schemaVersion), payload.data);
     if (migrated.status !== 'ok') {
       return validationError(
         migrated.status === 'unsupported_version' ? 'schema_unsupported' : 'cloud_state_unexpected',
@@ -79,7 +79,7 @@ export function validateCloudNamespaceDocument<Namespace extends CloudNamespace>
     }
     return {
       ok: true,
-      value: { schemaVersion: currentVersion, payload: { data: migrated.state.data } } as CloudNamespaceDocument<Namespace>,
+      value: { schemaVersion, payload: { data: migrated.state.data } } as CloudNamespaceDocument<Namespace>,
     };
   }
 

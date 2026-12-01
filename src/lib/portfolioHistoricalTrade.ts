@@ -63,6 +63,7 @@ export function prepareManualTradeForSave(
   intent: ManualTradeSaveIntent,
   nowIso = new Date().toISOString(),
 ): PreparedManualTrade {
+  if (existing?.assignment) throw new Error('Use Manage Shares to correct this assigned lot.');
   const historicalOutcome = intent.historicalOutcome ?? 'held_to_expiration';
   const status = intent.mode === 'open'
     ? 'open'

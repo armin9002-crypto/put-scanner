@@ -4,6 +4,7 @@ import { RejectedOptionChainError } from './optionChainCache.ts';
 import { getOptionChainExpirationEvidence } from './optionExpiryNavigation.ts';
 import { parseYahooOptionSymbol } from './optionMarketIntegrity.ts';
 import { makePortfolioContractKey, optionContractMatchesExactIdentity } from './portfolioContractIdentity.ts';
+import { deriveAssignedLotEconomics } from './portfolioAssignment.ts';
 import type { PortfolioMarketData, PortfolioTrade } from './portfolioStorage.ts';
 import type { OptionContract, OptionsChainData, OptionIntegrityReasonCode } from './types.ts';
 
@@ -89,9 +90,41 @@ export function retainPortfolioMarketAfterUntrustedRefresh(
 }
 
 function sameMarketDataTarget(current: PortfolioTrade, requested: PortfolioTrade): boolean {
-  return current.status === 'open'
-    && requested.status === 'open'
-    && makePortfolioContractKey(current) === makePortfolioContractKey(requested);
+  if (current.status === 'open' && requested.status === 'open') {
+    return makePortfolioContractKey(current) === makePortfolioContractKey(requested);
+  }
+  if (current.status !== 'assigned' || requested.status !== 'assigned') return false;
+  return current.updatedAt === requested.updatedAt && makePortfolioContractKey(current) === makePortfolioContractKey(requested)
+    && JSON.stringify(current.assignment) === JSON.stringify(requested.assignment) && hasRefreshableAssignedShares(current);
+}
+
+/** A confirmed holding, not a legacy assigned-status record, is quote eligible. */
+export function hasRefreshableAssignedShares(trade: PortfolioTrade): boolean {
+  const remainingShares = deriveAssignedLotEconomics(trade, { mark: null })?.remainingShares;
+  return trade.status === 'assigned' && typeof remainingShares === 'number' && Number.isFinite(remainingShares) && remainingShares > 0;
+}
+
+/**
+ * Assigned shares use only the batched underlying quote. A failed refresh
+ * retains the previously observed price and timestamp while flagging it stale.
+ */
+export function applyTransientAssignedShareMark(
+  trade: PortfolioTrade,
+  update: { price?: number | null; observedAt: string; basisDate: string; stale: boolean; attemptedAt?: string },
+): PortfolioTrade {
+  const price = typeof update.price === 'number' && Number.isFinite(update.price) && update.price > 0
+    ? update.price
+    : null;
+  const prior = trade.latestMarketData?.assignmentMark;
+  const assignmentMark = price != null && (!prior || Date.parse(update.observedAt) >= Date.parse(prior.observedAt))
+    ? { price, observedAt: update.observedAt, basisDate: update.basisDate, stale: update.stale }
+    : prior
+      ? { ...prior, stale: true }
+      : undefined;
+  return applyTransientPortfolioMarketData(trade, {
+    ...(assignmentMark ? { assignmentMark } : {}),
+    latestRefreshAttemptAt: update.attemptedAt ?? update.observedAt,
+  });
 }
 
 function refreshedAt(value: PortfolioTrade): number {

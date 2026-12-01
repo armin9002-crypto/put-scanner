@@ -10,6 +10,9 @@ import { RECOMMENDATIONS_MINIMUM_DTE_KEY } from '../src/lib/recommendationPrefer
 import { PORTFOLIO_EXPIRY_GROUPS_KEY } from '../src/lib/portfolioSchedulePreferences.ts';
 import { createPutScannerBackupFromCloudState, validatePutScannerBackup } from '../src/lib/userDataBackup.ts';
 import { confirmPortfolioTradeExpiredWorthless } from '../src/lib/portfolioRealizedEconomics.ts';
+import { validateCloudNamespaceDocument } from '../src/lib/cloudState/cloudValidation.ts';
+import { calculatePortfolioSummary } from '../src/lib/portfolioMetrics.ts';
+import { buildPortfolioHistoricalCsvExport, PORTFOLIO_HISTORICAL_CSV_COLUMNS } from '../src/lib/portfolioHistoricalCsvExport.ts';
 
 const userId = '77777777-7777-4777-8777-777777777777';
 const fixedNow = new Date('2026-08-29T15:00:00.000Z');
@@ -151,6 +154,90 @@ function runtime(backend, legacy = new MemoryStorage(), options = {}) {
   });
   return { storage, manager, legacy };
 }
+
+const brokerAssignment = {
+  date: '2026-08-25', acquiredShares: 100, grossCost: 5000, acquisitionFees: 0,
+  basisConfirmedThrough: '2026-08-28', events: [],
+};
+
+test('early partial assignment commits both option quantities once, preserves entry facts and survives backup, reload and restore', async t => {
+  const underlying = trade('origin', 'independent entry', {
+    ticker: 'SOXL', soldPrice: 2.2834, entrySnapshot: { underlyingPrice: 52, delta: -0.24, iv: 43.8 },
+  });
+  const other = trade('other', 'independent entry', { ticker: 'SOXL', soldPrice: 1.17 });
+  const backend = new SharedCloudBackend(cloudState([underlying, other]));
+  const device = runtime(backend);
+  t.after(() => device.manager.destroy());
+  await device.manager.setAccount(userId, true);
+  const [reviewed] = readPortfolioTrades(device.storage).data;
+  backend.updateMode = 'commit_then_network_error';
+  await device.manager.savePortfolioAssignment(userId, reviewed, 1, brokerAssignment);
+  const [assigned, remainder, independent] = readPortfolioTrades(device.storage).data;
+  assert.equal(backend.updateCalls.length, 1);
+  assert.deepEqual(backend.fetchNamespaceCalls, ['portfolio']);
+  assert.equal(backend.state.portfolio.schemaVersion, 2);
+  assert.equal(backend.state.portfolio.revision, 11);
+  assert.equal(backend.state.watchlist.revision, 10);
+  assert.equal(backend.state.preferences.revision, 10);
+  assert.equal(assigned.status, 'assigned');
+  assert.equal(remainder.status, 'open');
+  assert.equal(assigned.id, reviewed.id);
+  assert.notEqual(remainder.id, assigned.id);
+  assert.equal(remainder.sourceLotId, assigned.id);
+  for (const slice of [assigned, remainder]) {
+    for (const key of ['soldDate', 'soldPrice', 'entryDelta', 'entryIv', 'entryVixClose', 'createdAt', 'ticker', 'strike', 'expiration']) {
+      assert.equal(slice[key], reviewed[key], key);
+    }
+    assert.deepEqual(slice.entrySnapshot, reviewed.entrySnapshot);
+  }
+  assert.equal(independent.updatedAt, other.updatedAt);
+  assert.equal(calculatePortfolioSummary([assigned, remainder]).totalEquityAtRisk, 5000);
+  assert.equal(calculatePortfolioSummary([assigned, remainder]).totalOpenContracts, 1);
+  const backup = validatePutScannerBackup(JSON.parse(JSON.stringify(createPutScannerBackupFromCloudState(backend.state))));
+  assert.deepEqual(backup.data.portfolio.data[0].assignment, brokerAssignment);
+  assert.equal(backup.data.portfolio.schemaVersion, 2);
+  assert.equal(validateCloudNamespaceDocument('portfolio', 1, backend.state.portfolio.payload, 'fetch_namespace').ok, false);
+  const sale = { ...brokerAssignment, events: [{ kind: 'sale', date: '2026-08-28', shares: 100, price: 55, fees: 0 }] };
+  await device.manager.savePortfolioAssignment(userId, assigned, 1, sale);
+  const row = buildPortfolioHistoricalCsvExport(readPortfolioTrades(device.storage).data, 'mid').rows[0];
+  const cell = key => row[PORTFOLIO_HISTORICAL_CSV_COLUMNS.indexOf(key)];
+  assert.ok(Math.abs(cell('Realized P&L') - 728.34) < 1e-9);
+  assert.equal(cell('Shares Remaining'), 0);
+  assert.equal(cell('Percent Captured'), null);
+  assert.equal(cell('Current Option Mark'), null);
+  assert.deepEqual(JSON.parse(cell('Share Sales and Splits (JSON)')), sale.events);
+  backend.updateMode = 'normal';
+  await device.manager.reload();
+  assert.deepEqual(readPortfolioTrades(device.storage).data[0].assignment, sale);
+  assert.equal((await device.manager.restoreBackup(backup)).ok, true);
+  assert.deepEqual(readPortfolioTrades(device.storage).data[0].assignment, brokerAssignment);
+});
+
+test('conflicting assignment is never retried, and an in-flight verification cannot hydrate a signed-out account', async t => {
+  const backend = new SharedCloudBackend();
+  const device = runtime(backend);
+  t.after(() => device.manager.destroy());
+  await device.manager.setAccount(userId, true);
+  const [reviewed] = readPortfolioTrades(device.storage).data;
+  backend.state.portfolio.revision += 1;
+  backend.state.portfolio.payload.data[0].notes = 'newer device';
+  await assert.rejects(device.manager.savePortfolioAssignment(userId, reviewed, 1, brokerAssignment), /latest Portfolio/);
+  assert.equal(backend.updateCalls.length, 1);
+  assert.equal(readPortfolioTrades(device.storage).data[0].notes, 'newer device');
+  assert.equal(device.manager.getSnapshot().phase, 'conflict');
+  await device.manager.reload();
+  const [latest] = readPortfolioTrades(device.storage).data;
+  await assert.rejects(device.manager.savePortfolioAssignment(userId, reviewed, 1, brokerAssignment), /lot changed/);
+  let release;
+  backend.beforeUpdate = () => new Promise(resolve => { release = resolve; });
+  const pending = device.manager.savePortfolioAssignment(userId, latest, 1, brokerAssignment);
+  await waitFor(() => release);
+  await device.manager.setAccount(null, true);
+  release();
+  await assert.rejects(pending, /account changed/);
+  assert.equal(device.manager.getSnapshot().phase, 'anonymous');
+  assert.equal(readPortfolioTrades(device.storage).status, 'missing');
+});
 
 test('legacy local Portfolio B never displays, pushes, merges, or conflicts with cloud Portfolio A', async t => {
   const legacy = new MemoryStorage({

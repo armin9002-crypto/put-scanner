@@ -2,6 +2,7 @@ import { isFiniteNumber } from './optionMetrics.ts';
 import { calculatePremiumCollected } from './portfolioMetrics.ts';
 import { makePortfolioContractKey } from './portfolioContractIdentity.ts';
 import { usMarketDateIso } from './portfolioEntryDelta.ts';
+import { deriveAssignedLotEconomics, getPortfolioAssignment } from './portfolioAssignment.ts';
 import type { PortfolioTrade } from './portfolioStorage.ts';
 
 function calendarDaysBetween(start: string, end: string | undefined): number | undefined {
@@ -54,6 +55,9 @@ export function canonicalHistoricalRealizedPnl(trade: PortfolioTrade): number | 
     if (premium != null && finalValue != null) return premium - finalValue;
   }
   if (trade.status === 'assigned') {
+    // A confirmed equity lifecycle realizes only its dated share sales.
+    // Legacy realized caches remain readable only for unreconciled records.
+    if (getPortfolioAssignment(trade)) return deriveAssignedLotEconomics(trade, { mark: null })?.realizedPnl ?? null;
     return isFiniteNumber(trade.realizedPnl) ? trade.realizedPnl : null;
   }
   return null;
@@ -65,6 +69,7 @@ export function canonicalHistoricalRealizedPnl(trade: PortfolioTrade): number | 
  * records the resolution later; assignments use their explicit resolution date.
  */
 export function canonicalHistoricalRealizedDate(trade: PortfolioTrade): string | null {
+  if (trade.assignment) return null; // Each subsequent sale has its own realization date.
   const date = trade.status === 'closed'
     ? trade.closeDate
     : trade.status === 'expired'
@@ -76,9 +81,9 @@ export function canonicalHistoricalRealizedDate(trade: PortfolioTrade): string |
 }
 
 export function canonicalHistoricalDaysHeld(trade: PortfolioTrade): number | null {
-  const exitDate = trade.status === 'expired_price_pending'
+  const exitDate = trade.assignment?.date ?? (trade.status === 'expired_price_pending'
     ? trade.expiration
-    : canonicalHistoricalRealizedDate(trade);
+    : canonicalHistoricalRealizedDate(trade));
   return calendarDaysBetween(trade.soldDate, exitDate ?? undefined) ?? null;
 }
 
@@ -200,6 +205,7 @@ export function reconcilePortfolioTradeEconomics(previous: PortfolioTrade | null
     || previous.contracts !== candidate.contracts
     || previous.soldPrice !== candidate.soldPrice
     || previous.soldDate !== candidate.soldDate;
+  if (candidate.assignment) return candidate; // Preserve original option-resolution evidence.
   const assigned = { ...clearExpirationResolution(candidate), resolvedDate: candidate.resolvedDate };
   const realizedPnl = assignmentEconomicsChanged ? undefined : previous.realizedPnl;
   return {

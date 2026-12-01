@@ -7,6 +7,8 @@ import { PORTFOLIO_GROUP_MODE_KEY } from '../portfolioSchedulePreferences.ts';
 import {
   createPortfolioStorageEnvelope,
   migratePortfolioState,
+  portfolioSchemaVersion,
+  readPortfolioTrades,
   PORTFOLIO_DURABLE_SCHEMA_VERSION,
   PORTFOLIO_STORAGE_KEY,
   serializePortfolioStorageEnvelope,
@@ -35,6 +37,9 @@ import {
   type HistoricalPortfolioImportCommitResult,
 } from './accountStateContext.ts';
 import { AccountStateMemoryStorage } from './accountStateStorage.ts';
+import { applyPortfolioAssignment } from '../portfolioAssignmentMutation.ts';
+import { validatePortfolioAssignment, type PortfolioAssignment } from '../portfolioAssignment.ts';
+import type { PortfolioMarketData } from '../portfolioStorage.ts';
 import { readAccountMemoryNamespace } from './accountStateDocuments.ts';
 import { retireLegacyDurableAccountKeys } from './legacyAccountCleanup.ts';
 import { canonicalJsonEqual } from './stateComparison.ts';
@@ -70,10 +75,11 @@ function emptyInitialization(): CloudInitializationInput {
   };
 }
 
-function portfolioEntry(row: CloudStateSet['portfolio']): readonly [string, string] {
+function portfolioEntry(row: CloudStateSet['portfolio'], marks: Record<string, PortfolioMarketData> = {}): readonly [string, string] {
   const serialized = serializePortfolioStorageEnvelope(createPortfolioStorageEnvelope(
     row.payload.data,
     { updatedAt: row.updatedAt, revision: row.revision },
+    marks,
   ));
   if (serialized.status !== 'ok') throw new Error(serialized.error);
   return [PORTFOLIO_STORAGE_KEY, serialized.serialized] as const;
@@ -128,7 +134,7 @@ function namespaceDocument(
 
 function backupDocuments(backup: PutScannerBackup): CloudInitializationInput {
   return {
-    portfolio: { schemaVersion: 1, payload: { data: backup.data.portfolio.data } },
+    portfolio: { schemaVersion: backup.data.portfolio.schemaVersion, payload: { data: backup.data.portfolio.data } },
     watchlist: { schemaVersion: 1, payload: { data: backup.data.watchlist.data } },
     preferences: { schemaVersion: 1, payload: { data: backup.data.preferences.data } },
   };
@@ -309,6 +315,69 @@ export class CloudAuthoritativeAccountStateManager {
     return { ok: true };
   }
 
+  async savePortfolioAssignment(
+    expectedUser: string | null, original: PortfolioTrade, contracts: number, assignment: PortfolioAssignment,
+  ): Promise<void> {
+    const { userId, cloud, phase, pendingWrites } = this.snapshot;
+    if (!userId || expectedUser !== userId || !cloud || phase !== 'ready' || pendingWrites || this.processing.size) {
+      throw new Error('Load the account and finish any pending save before recording an assignment.');
+    }
+    const next = applyPortfolioAssignment(cloud.portfolio.payload.data, original, contracts, assignment, this.now());
+    const validated = migratePortfolioState(2, next);
+    if (validated.status !== 'ok') throw new Error('The resulting option lots or assignment facts failed validation.');
+    const intended = { data: validated.state.data };
+    const epoch = ++this.writeEpoch;
+    const checkAccount = () => {
+      if (this.writeEpoch !== epoch || this.snapshot.userId !== userId) throw new Error('The account changed during the assignment save.');
+    };
+    const memory = readPortfolioTrades(this.storage);
+    if (memory.status !== 'ok') throw new Error('Reload Portfolio before recording an assignment.');
+    const marks: Record<string, PortfolioMarketData> = {};
+    for (const trade of memory.data) {
+      if (!trade.latestMarketData) continue;
+      if (trade.id !== original.id) marks[trade.id] = trade.latestMarketData;
+      else if (trade.assignment && trade.latestMarketData.assignmentMark && validatePortfolioAssignment(assignment).remainingShares) {
+        marks[trade.id] = { assignmentMark: trade.latestMarketData.assignmentMark };
+      }
+    }
+    this.storage.setWritable(false);
+    this.setSnapshot({ ...this.snapshot, phase: 'saving', pendingWrites: 1, message: 'Saving assignment…' });
+    const client = this.clientForUser(userId);
+    try {
+      const update = await client.updateNamespaceIfRevisionMatches('portfolio', cloud.portfolio.revision, 2, intended);
+      checkAccount();
+      const read = await client.fetchNamespace('portfolio');
+      checkAccount();
+      if (!read.ok || !read.value) throw new Error('Assignment save could not be verified. Reload your account before retrying.');
+      const row = read.value;
+      const verified = row.revision === cloud.portfolio.revision + 1 && row.schemaVersion === 2
+        && canonicalJsonEqual(row.payload, intended) && (update.ok || update.error.code !== 'conflict');
+      // Rehydrate only the Portfolio namespace. A conflicting remote edit can
+      // change any ticker or lifecycle, invalidating all cached lot bindings.
+      this.storage.replaceKeys([PORTFOLIO_STORAGE_KEY], [portfolioEntry(row, verified ? marks : {})]);
+      this.storage.setWritable(verified);
+      const message = verified ? 'Assignment verified in your cloud Portfolio.'
+        : 'Assignment save could not be confirmed against the latest Portfolio. Reload and review the lot.';
+      this.setSnapshot({
+        ...this.snapshot, cloud: { ...cloud, portfolio: row }, phase: verified ? 'ready' : 'conflict',
+        pendingWrites: 0, conflictNamespace: verified ? null : 'portfolio', message,
+        ...(verified ? { lastSavedAt: this.now().toISOString() } : { renderVersion: this.snapshot.renderVersion + 1 }),
+      });
+      if (!verified) {
+        this.storage.publishNotice({ kind: 'conflict', message });
+        throw new Error(message);
+      }
+    } catch (error) {
+      checkAccount();
+      if (this.snapshot.phase === 'saving') {
+        const message = 'Assignment save is unverified. Reload the account before making another edit.';
+        this.setSnapshot({ ...this.snapshot, phase: 'error', pendingWrites: 0, message });
+        this.storage.publishNotice({ kind: 'save_failed', message });
+      }
+      throw error;
+    }
+  }
+
   async commitHistoricalPortfolioImport(
     request: HistoricalPortfolioImportCommitRequest,
   ): Promise<HistoricalPortfolioImportCommitResult> {
@@ -381,7 +450,8 @@ export class CloudAuthoritativeAccountStateManager {
     }
     const backupFilename = buildPutScannerBackupFilename('pre-historical-import-backup', new Date(backup.exportedAt));
     const intendedPortfolio = [...latest.portfolio.payload.data, ...selected.state.data];
-    const validatedNext = migratePortfolioState(PORTFOLIO_DURABLE_SCHEMA_VERSION, intendedPortfolio);
+    const portfolioVersion = portfolioSchemaVersion(intendedPortfolio);
+    const validatedNext = migratePortfolioState(portfolioVersion, intendedPortfolio);
     if (validatedNext.status !== 'ok' || validatedNext.state.data.length !== intendedPortfolio.length) {
       return historicalImportFailure('validation_failed', 'The complete resulting Portfolio failed canonical validation. No lots were imported.');
     }
@@ -425,7 +495,7 @@ export class CloudAuthoritativeAccountStateManager {
     const update = await client.updateNamespaceIfRevisionMatches(
       'portfolio',
       latest.portfolio.revision,
-      PORTFOLIO_DURABLE_SCHEMA_VERSION,
+      portfolioVersion,
       { data: validatedNext.state.data },
     );
     if (writeEpoch !== this.writeEpoch || this.snapshot.userId !== userId) {

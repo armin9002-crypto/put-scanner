@@ -16,7 +16,7 @@ export interface CloudPayload<Namespace extends CloudNamespace = CloudNamespace>
 }
 
 export interface CloudNamespaceDocument<Namespace extends CloudNamespace = CloudNamespace> {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   payload: CloudPayload<Namespace>;
 }
 
