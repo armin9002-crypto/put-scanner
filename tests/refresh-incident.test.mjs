@@ -55,7 +55,7 @@ test('HTTP revalidation acquires once and is not stored by CDN; ordinary reads r
   }
 });
 
-test('batch price fallback keeps the daily-close timestamp paired with its price', async t => {
+test('batch price fallback remains available without assigning it as-traded share quote provenance', async t => {
   invalidateYahooSession();
   t.after(invalidateYahooSession);
   const closeTime = Math.floor(Date.parse('2026-10-20T20:00:00Z') / 1000);
@@ -68,7 +68,7 @@ test('batch price fallback keeps the daily-close timestamp paired with its price
   await pricesHandler({ query: { tickers: 'PAIR', revalidate: '1' }, headers: {} }, res);
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.PAIR.price, 100);
-  assert.equal(res.body.PAIR.priceObservedAt, closeTime);
+  assert.equal(res.body.PAIR.priceObservedAt, null);
   assert.equal(res.body.PAIR.providerMarketTime, unrelatedMarketTime);
 });
 

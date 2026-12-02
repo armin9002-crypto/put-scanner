@@ -193,7 +193,7 @@ export function historyDaysHeld(trade: PortfolioTrade): number | null {
   const derived = derivedHistoricalPositionMetric(trade, 'daysHeld');
   if (derived !== undefined) return derived;
   const canonical = canonicalHistoricalDaysHeld(trade);
-  if (canonical != null) return canonical;
+  if (canonical != null || trade.assignment) return canonical;
   if (Number.isFinite(trade.daysHeld)) return trade.daysHeld!;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(trade.soldDate)) return null;
   const end = trade.closeDate ?? trade.resolvedDate ?? trade.expiration;
@@ -446,6 +446,7 @@ export function historyEntryVix(trade: PortfolioTrade): number | null {
 export function historyPriceAtExpiration(trade: PortfolioTrade): number | null {
   const derived = derivedHistoricalPositionMetric(trade, 'priceAtExpiration');
   if (derived !== undefined) return derived;
+  if (trade.assignment && trade.assignment.date !== (trade.expirationCloseDate ?? trade.expiration)) return null;
   if (trade.status === 'closed' && isFiniteNumber(trade.closeUnderlyingPrice)) return trade.closeUnderlyingPrice;
   return isFiniteNumber(trade.expirationClosePrice) ? trade.expirationClosePrice : null;
 }
@@ -506,7 +507,13 @@ export function buildHistoryAnalytics(trades: PortfolioTrade[]) {
     options.reduce((sum, item) => sum + (item.premium ?? 0), 0));
   const dayValues = resolved.map(item => item.days).filter((value): value is number => value != null);
   const counts = { expired_worthless: 0, closed: 0, expired_itm: 0, assigned: 0 };
-  trades.forEach(trade => { const outcome = historyOutcome(trade); if (outcome in counts) counts[outcome as keyof typeof counts] += 1; });
+  trades.forEach(trade => {
+    if (trade.status === 'assigned') counts.assigned += 1;
+  });
+  resolved.forEach(({ trade }) => {
+    const outcome = historyOutcome(trade);
+    if (outcome === 'expired_worthless' || outcome === 'expired_itm' || outcome === 'closed') counts[outcome] += 1;
+  });
   const totalOutcomes = Object.values(counts).reduce((sum, value) => sum + value, 0);
   const originalAyItems = resolved.map(item => calculateOriginalAnnualizedYield(item.trade)).filter((value): value is number => value != null);
   const entryDelta = calculateHistoryWeightedEntryDelta(trades);

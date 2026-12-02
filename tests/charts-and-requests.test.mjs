@@ -46,6 +46,24 @@ test('broker dedupes in-flight work and marks the joined caller', async () => {
   assert.equal(first.meta.deduped || second.meta.deduped, true);
 });
 
+test('disjoint request batches sharing a cache do not coalesce in flight', async () => {
+  let release;
+  let secondStarted = false;
+  const first = requestMarketData(optionsFor('shared-batches', {
+    inFlightKey: 'shared-batches:SOXL', fetcher: () => new Promise(resolve => { release = resolve; }),
+  }));
+  const second = requestMarketData(optionsFor('shared-batches', {
+    inFlightKey: 'shared-batches:TQQQ', fetcher: async () => {
+      secondStarted = true;
+      return { value: 2 };
+    },
+  }));
+  release({ value: 1 });
+  const results = await Promise.all([first, second]);
+  assert.equal(secondStarted, true);
+  assert.deepEqual(results.map(result => result.data.value), [1, 2]);
+});
+
 test('429 uses stale fallback and circuit resets after cooldown', async () => {
   const realNow = Date.now;
   let now = 2_000_000;

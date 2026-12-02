@@ -239,6 +239,68 @@ test('conflicting assignment is never retried, and an in-flight verification can
   assert.equal(readPortfolioTrades(device.storage).status, 'missing');
 });
 
+test('partial assignment keeps the active remainder quote and writes no transient data to cloud or backup', async t => {
+  const backend = new SharedCloudBackend();
+  const device = runtime(backend);
+  t.after(() => device.manager.destroy());
+  await device.manager.setAccount(userId, true);
+  const [original] = readPortfolioTrades(device.storage).data;
+  const quote = { optionAsk: 1, optionBid: 0.9, refreshedAt: fixedNow.toISOString() };
+  assert.equal(writePortfolioTrades(device.storage, [{ ...original, latestMarketData: quote }]).status, 'ok');
+  await device.manager.savePortfolioAssignment(userId, original, 1, brokerAssignment);
+  const [assigned, remainder] = readPortfolioTrades(device.storage).data;
+  assert.equal(assigned.latestMarketData, undefined);
+  assert.deepEqual(remainder.latestMarketData, quote);
+  assert.equal(calculatePortfolioSummary([assigned, remainder], 'ask').totalOpenContracts, 1);
+  assert.equal(backend.updateCalls.length, 1);
+  assert.ok(backend.state.portfolio.payload.data.every(lot => !('latestMarketData' in lot)));
+  const backup = createPutScannerBackupFromCloudState(backend.state);
+  backup.data.portfolio.data[0].assignment.events = [{ kind: 'sale', date: '2026-08-28', shares: 101, price: 55, fees: 0 }];
+  assert.throws(() => validatePutScannerBackup(backup), /portfolio/i);
+});
+
+test('a delayed Portfolio conflict read for the previous account cannot replace the next account', async t => {
+  const nextUser = '88888888-8888-4888-8888-888888888888';
+  const old = new SharedCloudBackend();
+  const next = new SharedCloudBackend(cloudState([trade('cloud-b', 'Portfolio B')]));
+  for (const row of Object.values(next.state)) row.userId = nextUser;
+  const oldClient = old.client();
+  let finishRead;
+  const fetchNamespace = oldClient.fetchNamespace;
+  oldClient.fetchNamespace = namespace => new Promise(resolve => { finishRead = async () => resolve(await fetchNamespace(namespace)); });
+  const device = runtime(old, new MemoryStorage(), { clientForUser: id => id === userId ? oldClient : next.client() });
+  t.after(() => device.manager.destroy());
+  await device.manager.setAccount(userId, true);
+  old.state.portfolio.revision += 1;
+  writePortfolioTrades(device.storage, readPortfolioTrades(device.storage).data.map(lot => ({ ...lot, notes: 'Conflicting A edit' })));
+  await waitFor(() => finishRead);
+  await device.manager.setAccount(nextUser, true);
+  await finishRead();
+  assert.equal(device.manager.getSnapshot().cloud.portfolio.userId, nextUser);
+  assert.deepEqual(readPortfolioTrades(device.storage).data.map(lot => lot.id), ['cloud-b']);
+});
+
+test('an in-flight write from another account does not claim the next account’s Portfolio queue', async t => {
+  const nextUser = '88888888-8888-4888-8888-888888888888';
+  const old = new SharedCloudBackend();
+  const next = new SharedCloudBackend(cloudState([trade('cloud-b', 'Portfolio B')]));
+  for (const row of Object.values(next.state)) row.userId = nextUser;
+  let finishWrite;
+  old.beforeUpdate = () => new Promise(resolve => { finishWrite = resolve; });
+  const device = runtime(old, new MemoryStorage(), { clientForUser: id => id === userId ? old.client() : next.client() });
+  t.after(() => device.manager.destroy());
+  await device.manager.setAccount(userId, true);
+  writePortfolioTrades(device.storage, readPortfolioTrades(device.storage).data.map(lot => ({ ...lot, notes: 'Pending A edit' })));
+  await waitFor(() => finishWrite);
+  await device.manager.setAccount(nextUser, true);
+  writePortfolioTrades(device.storage, readPortfolioTrades(device.storage).data.map(lot => ({ ...lot, notes: 'Saved B edit' })));
+  finishWrite();
+  await waitFor(() => device.manager.getSnapshot().phase === 'ready');
+  assert.equal(next.updateCalls.length, 1);
+  assert.equal(next.state.portfolio.payload.data[0].notes, 'Saved B edit');
+  assert.equal(device.manager.getSnapshot().cloud.portfolio.userId, nextUser);
+});
+
 test('legacy local Portfolio B never displays, pushes, merges, or conflicts with cloud Portfolio A', async t => {
   const legacy = new MemoryStorage({
     [PORTFOLIO_STORAGE_KEY]: JSON.stringify([trade('local-b', 'Portfolio B')]),

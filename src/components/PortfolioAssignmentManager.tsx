@@ -32,12 +32,13 @@ function asNumber(value: DraftNumber) { return value === '' ? NaN : value; }
 
 export default function PortfolioAssignmentManager({ trade, onSave, onClose }: Props) {
   const existing = trade.assignment;
+  const allowUnknownDate = (trade.assignmentSource?.status ?? trade.status) === 'assigned';
   const today = usMarketDateIso();
   const [quantity, setQuantity] = useState<DraftNumber>(trade.contracts);
-  const [date, setDate] = useState(existing?.date ?? (trade.status === 'assigned' && trade.resolvedDate && trade.resolvedDate <= trade.expiration ? trade.resolvedDate : ''));
+  const [date, setDate] = useState(existing?.date ?? '');
   const [shares, setShares] = useState<DraftNumber>(existing?.acquiredShares ?? '');
   const [cost, setCost] = useState<DraftNumber>(existing?.grossCost ?? '');
-  const [fees, setFees] = useState<DraftNumber>(existing?.acquisitionFees ?? 0);
+  const [fees, setFees] = useState<DraftNumber>(existing?.acquisitionFees ?? '');
   const [through, setThrough] = useState(existing?.basisConfirmedThrough ?? '');
   const [events, setEvents] = useState<PortfolioAssignmentEvent[]>(existing?.events ?? []);
   const [error, setError] = useState('');
@@ -48,21 +49,22 @@ export default function PortfolioAssignmentManager({ trade, onSave, onClose }: P
   useBlockingOverlayBehavior({ panelRef: panel, overlayRef: overlay, initialFocusRef: panel, onEscape: onClose, escapeEnabled: !saving });
 
   const contracts = asNumber(quantity);
-  const assignment = { date, acquiredShares: asNumber(shares), grossCost: asNumber(cost), acquisitionFees: asNumber(fees), basisConfirmedThrough: through, events };
+  const assignment = { date: date || null, acquiredShares: asNumber(shares), grossCost: asNumber(cost), acquisitionFees: asNumber(fees), basisConfirmedThrough: through, events };
   const validQuantity = Number.isSafeInteger(contracts) && contracts > 0 && contracts <= trade.contracts;
-  const draft = deriveAssignedLotEconomics({ ...trade, status: 'assigned', contracts, assignment }, { today });
+  const draft = deriveAssignedLotEconomics({ ...trade, status: 'assigned', contracts, assignment,
+    assignmentSource: trade.assignmentSource ?? (allowUnknownDate ? { contracts: trade.contracts, status: 'assigned' } : undefined) }, { today });
   const market = trade.latestMarketData?.assignmentMark;
   const lastSale = draft?.sales[draft.sales.length - 1];
   const end = draft?.remainingShares === 0 && lastSale ? lastSale.date : today;
-  const markStatus = !draft ? '' : draft.remainingShares === 0 ? 'Liquidated' : draft.mark ? (draft.mark.stale ? 'Stale quote' : 'Current quote')
+  const markStatus = !draft ? '' : draft.remainingShares === 0 ? 'Liquidated' : draft.mark ? (draft.mark.stale ? 'Stale quote · review the confirmed share basis' : 'Current quote')
     : draft.markCoverage === 'uncovered' ? 'Confirm share basis through ' + market?.basisDate
-    : draft.markCoverage === 'incompatible' ? 'Quote and share basis differ' : 'Quote unavailable';
+    : draft.markCoverage === 'incompatible' ? 'Quote and share basis differ' : existing ? 'Quote unavailable' : 'Quote fetched after confirmation';
   const updateEvent = (index: number, patch: Partial<PortfolioAssignmentEvent>) =>
     setEvents(current => current.map((event, i) => i === index ? { ...event, ...patch } as PortfolioAssignmentEvent : event));
 
   async function save() {
     if (submitting.current) return;
-    const validation = validatePortfolioAssignment(assignment, { ...trade, today });
+    const validation = validatePortfolioAssignment(assignment, { ...trade, today, allowUnknownDate });
     if (!validQuantity) return setError('Enter a whole contract quantity within this lot.');
     if (!validation.valid || !draft) return setError(validation.errors[0] ?? 'The acquisition or sale economics are invalid.');
     submitting.current = true;
@@ -97,8 +99,14 @@ export default function PortfolioAssignmentManager({ trade, onSave, onClose }: P
               {trade.realizedPnl != null && ' · previously recorded P&L ' + formatCurrency(trade.realizedPnl)}</p>
           </details>}
         <div className="assignment-grid">
-          <NumericField label="Assigned contracts" value={quantity} onChange={setQuantity} step="1" />
-          <Field label="Assignment date"><input type="date" min={trade.soldDate} max={today < trade.expiration ? today : trade.expiration} value={date} onChange={e => setDate(e.target.value)} /></Field>
+          <NumericField label="Assigned contracts" value={quantity} onChange={value => {
+            if (quantity !== value) {
+              setShares('');
+              setCost('');
+            }
+            setQuantity(value);
+          }} step="1" />
+          <Field label={allowUnknownDate ? 'Assignment date (if known)' : 'Assignment date'}><input type="date" min={trade.soldDate} max={today < trade.expiration ? today : trade.expiration} value={date} onChange={e => setDate(e.target.value)} /></Field>
           <NumericField label="Acquired shares" value={shares} onChange={setShares} step="1" />
           <NumericField label="Gross acquisition cost ($)" value={cost} onChange={setCost} />
           <NumericField label="Acquisition fees ($)" value={fees} onChange={setFees} />
@@ -108,7 +116,8 @@ export default function PortfolioAssignmentManager({ trade, onSave, onClose }: P
           Use standard delivery · {contracts * 100} shares at {formatCurrency(trade.strike)}
         </button>}
         {validQuantity && contracts < trade.contracts && <p>{trade.contracts - contracts} contract(s) keep their recorded option status.</p>}
-        <p>Review all sales and splits through the confirmation date. A newer quote needs a matching share basis. Mixed or cash-only deliverables require broker reconciliation.</p>
+        <button type="button" className="assignment-link" onClick={() => setThrough(today)}>{events.length ? 'Confirm recorded sales and splits through today' : 'I still hold all these shares with no splits through today'}</button>
+        <p>Include any sales or splits before confirming. Prices use the last share basis you confirmed. Mixed or cash-only deliverables require broker reconciliation.</p>
         <div className="assignment-events-heading"><h3>Sales and splits</h3><div>
           <button type="button" onClick={() => setEvents([...events, { kind: 'sale', date: today, shares: draft?.remainingShares ?? NaN, price: NaN, fees: 0 }])}><Plus size={13}/> Sale</button>
           <button type="button" onClick={() => setEvents([...events, { kind: 'split', date: today, numerator: NaN, denominator: NaN }])}><Plus size={13}/> Split</button>
@@ -116,7 +125,7 @@ export default function PortfolioAssignmentManager({ trade, onSave, onClose }: P
         {events.map((event, i) => <fieldset key={i} className="assignment-event">
           <legend>{event.kind === 'sale' ? 'Share sale' : 'Share split'} {i + 1}</legend>
           <div className="assignment-grid">
-            <Field label="Event date"><input type="date" min={date} max={today} value={event.date} onChange={e => updateEvent(i, { date: e.target.value })} /></Field>
+            <Field label="Event date"><input type="date" min={date || trade.soldDate} max={today} value={event.date} onChange={e => updateEvent(i, { date: e.target.value })} /></Field>
             {event.kind === 'sale' ? <>
               <NumericField label="Shares sold" value={event.shares} onChange={v => updateEvent(i, { shares: asNumber(v) })} />
               <NumericField label="Sale price per share ($)" value={event.price} onChange={v => updateEvent(i, { price: asNumber(v) })} />
@@ -129,18 +138,18 @@ export default function PortfolioAssignmentManager({ trade, onSave, onClose }: P
           <button type="button" className="assignment-link" onClick={() => setEvents(events.filter((_, index) => i !== index))}>Remove {event.kind}</button>
         </fieldset>)}
         {draft && <section aria-label="Assigned lot economics" className="assignment-economics">
-          <h3>Lot economics</h3><p>{markStatus}{market && draft.remainingShares > 0 ? ' · ' + new Date(market.observedAt).toLocaleString(undefined, { timeZoneName: 'short' }) : ''}</p>
+          <h3>Lot economics</h3><p>{markStatus}{draft.mark ? ' · ' + new Date(draft.mark.observedAt).toLocaleString(undefined, { timeZoneName: 'short' }) : ''}</p>
           <dl>{[
             ['Remaining shares', draft.remainingShares.toLocaleString('en-US', { maximumFractionDigits: 8 })],
-            ['Underlying price', formatCurrency(draft.remainingShares ? market?.price : null)],
+            ['Underlying price', formatCurrency(draft.mark?.price)],
             ['Economic basis', formatCurrency(draft.acquiredEconomicBasis)],
             ['Basis / acquired share', formatCurrency(draft.effectiveBasisPerShare, 4)],
             ['Remaining basis', formatCurrency(draft.remainingEconomicBasis)],
             ['Market value', formatCurrency(draft.marketValue)],
             ['Realized P&L', formatCurrency(draft.realizedPnl)], ['Unrealized P&L', formatCurrency(draft.unrealizedPnl)],
             ['Combined P&L', formatCurrency(draft.combinedPnl)],
-            ['Put duration', assignmentDaysBetween(trade.soldDate, date) + ' days'],
-            ['Equity duration', assignmentDaysBetween(date, end) + ' days'],
+            ['Put duration', date ? assignmentDaysBetween(trade.soldDate, date) + ' days' : '—'],
+            ['Equity duration', date ? assignmentDaysBetween(date, end) + ' days' : '—'],
             ['Investment duration', assignmentDaysBetween(trade.soldDate, end) + ' days'],
           ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
           {draft.sales.map((sale, i) => <p key={i}>{sale.date} · {formatCurrency(sale.netProceeds)} net proceeds · {formatCurrency(sale.realizedPnl)} realized · {sale.investmentHoldingDays} investment days</p>)}

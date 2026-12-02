@@ -4,7 +4,8 @@ import { RejectedOptionChainError } from './optionChainCache.ts';
 import { getOptionChainExpirationEvidence } from './optionExpiryNavigation.ts';
 import { parseYahooOptionSymbol } from './optionMarketIntegrity.ts';
 import { makePortfolioContractKey, optionContractMatchesExactIdentity } from './portfolioContractIdentity.ts';
-import { deriveAssignedLotEconomics } from './portfolioAssignment.ts';
+import { assessAssignmentMark, deriveAssignedLotEconomics } from './portfolioAssignment.ts';
+import { usMarketDateIso } from './portfolioEntryDelta.ts';
 import type { PortfolioMarketData, PortfolioTrade } from './portfolioStorage.ts';
 import type { OptionContract, OptionsChainData, OptionIntegrityReasonCode } from './types.ts';
 
@@ -112,18 +113,25 @@ export function applyTransientAssignedShareMark(
   trade: PortfolioTrade,
   update: { price?: number | null; observedAt: string; basisDate: string; stale: boolean; attemptedAt?: string },
 ): PortfolioTrade {
-  const price = typeof update.price === 'number' && Number.isFinite(update.price) && update.price > 0
-    ? update.price
+  const attemptedAt = update.attemptedAt ?? update.observedAt;
+  const timestamp = Date.parse(update.observedAt);
+  const candidate = typeof update.price === 'number' && timestamp <= Date.parse(attemptedAt)
+    ? { price: update.price, observedAt: update.observedAt, basisDate: update.basisDate, stale: update.stale }
     : null;
   const prior = trade.latestMarketData?.assignmentMark;
-  const assignmentMark = price != null && (!prior || Date.parse(update.observedAt) >= Date.parse(prior.observedAt))
-    ? { price, observedAt: update.observedAt, basisDate: update.basisDate, stale: update.stale }
+  const marketDate = usMarketDateIso(attemptedAt);
+  const coverage = trade.assignment && assessAssignmentMark(candidate, trade.assignment, trade.expiration, marketDate);
+  const priorCoverage = trade.assignment && assessAssignmentMark(prior ?? null, trade.assignment, trade.expiration, marketDate);
+  const usable = coverage === 'available' || (coverage === 'uncovered' && priorCoverage !== 'available');
+  const newerOrMoreCompatible = !prior || timestamp >= Date.parse(prior.observedAt) || (coverage === 'available' && priorCoverage !== 'available');
+  const assignmentMark = usable && candidate && newerOrMoreCompatible
+    ? candidate
     : prior
       ? { ...prior, stale: true }
       : undefined;
   return applyTransientPortfolioMarketData(trade, {
     ...(assignmentMark ? { assignmentMark } : {}),
-    latestRefreshAttemptAt: update.attemptedAt ?? update.observedAt,
+    latestRefreshAttemptAt: attemptedAt,
   });
 }
 

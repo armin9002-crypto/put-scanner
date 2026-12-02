@@ -3,7 +3,6 @@ import type { MarketTimestampSource } from './marketTimestamp.ts';
 import type { OptionIntegrityReasonCode, OptionIntegrityStatus } from './types.ts';
 import { reconcilePortfolioTradeEconomics } from './portfolioRealizedEconomics.ts';
 import { deriveAssignedLotEconomics, isAssignmentIsoDate, validatePortfolioAssignment, type PortfolioAssignment, type AssignmentMark } from './portfolioAssignment.ts';
-import { usMarketDateIso } from './portfolioEntryDelta.ts';
 
 export type PortfolioTradeStatus = 'open' | 'closed' | 'expired' | 'assigned' | 'expired_price_pending';
 export type PortfolioResolutionType = 'expired_worthless' | 'expired_itm' | 'expired_price_pending';
@@ -355,7 +354,7 @@ export function normalizePortfolioTrade(
     || !['open', 'expired', 'expired_price_pending', 'assigned'].includes(String(source.status))
     || typeof source.contracts !== 'number' || !Number.isSafeInteger(source.contracts) || source.contracts < contracts)) return null;
   if (raw.assignment !== undefined && (status !== 'assigned' || !assignmentHasOnlyDurableFields(raw.assignment)
-    || !validatePortfolioAssignment(raw.assignment, { expiration, soldDate, today: usMarketDateIso() }).valid)) return null;
+    || !validatePortfolioAssignment(raw.assignment, { expiration, soldDate, allowUnknownDate: isRecord(source) && source.status === 'assigned' }).valid)) return null;
 
   const now = options.timestampForMissingFields ?? new Date().toISOString();
   const id = typeof raw.id === 'string' && raw.id.trim()

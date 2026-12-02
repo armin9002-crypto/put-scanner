@@ -3,7 +3,8 @@ import test from 'node:test';
 import { assignmentHoldingOutcome, deriveAssignedLotEconomics, summarizeAssignedHoldings, validatePortfolioAssignment } from '../src/lib/portfolioAssignment.ts';
 import { applyPortfolioAssignment } from '../src/lib/portfolioAssignmentMutation.ts';
 import { buildOpenContractPositions, buildHistoricalContractPositions } from '../src/lib/portfolioContractPositions.ts';
-import { buildHistoryAnalytics, buildExpirationPeriodRealizedPnl, buildHistoryGroupAggregates, filterHistoryTrades, historyDaysHeld, historyFinalValue, historyPercentCaptured, historyPremium, historyRealizedIrr, historyRealizedPnl } from '../src/lib/portfolioHistoryAnalytics.ts';
+import { buildHistoryAnalytics, buildExpirationPeriodRealizedPnl, buildHistoryGroupAggregates, filterHistoryTrades, historyDaysHeld, historyFinalValue, historyPercentCaptured, historyPremium, historyPriceAtExpiration, historyRealizedIrr, historyRealizedPnl } from '../src/lib/portfolioHistoryAnalytics.ts';
+import { applyTransientAssignedShareMark } from '../src/lib/portfolioMarketRefresh.ts';
 import { buildPortfolioHistoricalStateSeries } from '../src/lib/portfolioHistoricalStateAnalytics.ts';
 import { buildRollingHistoricalAnalyticsSeries } from '../src/lib/rollingHistoricalAnalytics.ts';
 
@@ -161,4 +162,48 @@ test('validation rejects oversales and accepts reverse-split fractional cash-in-
   const fractional = assignment([{ kind: 'split', date: '2026-06-20', numerator: 1, denominator: 3 }, { kind: 'sale', date: '2026-06-21', shares: 66.66666666666667, price: 1, fees: 0 }]);
   const valid = validatePortfolioAssignment(fractional, { expiration: '2026-06-19', today: '2026-07-01' });
   assert.equal(valid.valid, true);
+});
+
+test('sale with fees, reverse split, stale mark and liquidation conserve total premium-adjusted basis', () => {
+  const split = { kind: 'split', date: '2026-06-30', numerator: 1, denominator: 3 };
+  const facts = { ...assignment([sale('2026-06-29', 50, 55, 3), split]), acquisitionFees: 20 };
+  const lot = trade(facts, quote(150, '2026-07-01'));
+  const retained = applyTransientAssignedShareMark(lot, { ...quote(159, '2026-07-02'), attemptedAt: '2026-07-02T20:30:00Z' });
+  const marked = deriveAssignedLotEconomics(retained, { today: '2026-07-02' });
+  assert.deepEqual(marked.mark, { ...lot.latestMarketData.assignmentMark, stale: true });
+  close(marked.remainingEconomicBasis, 7172.49);
+  close(marked.realizedPnl, 356.17);
+  close(marked.unrealizedPnl, 327.51);
+  close(marked.combinedPnl, 683.68);
+  const future = applyTransientAssignedShareMark(lot, { ...quote(999, '2026-07-01'), attemptedAt: '2026-07-01T19:00:00Z' });
+  assert.equal(future.latestMarketData.assignmentMark.price, 150);
+  const sold = trade({ ...facts, events: [...facts.events, sale('2026-07-01', 50, 120, 7)] });
+  const realized = deriveAssignedLotEconomics(sold);
+  close(realized.realizedPnl, -823.32);
+  assert.deepEqual([realized.remainingShares, realized.remainingEconomicBasis, realized.marketValue, realized.unrealizedPnl], [0, 0, 0, 0]);
+  close(historyRealizedIrr(sold), (356.17 / 59 - 1179.49 / 61) * 365 / 10000);
+});
+
+test('legacy assignment without a known date can mark while exact dates and option resolution evidence remain unknown', () => {
+  const legacy = { ...trade(undefined), resolvedDate: '2026-06-19', expirationClosePrice: 30 };
+  const facts = { ...assignment([]), date: null, basisConfirmedThrough: '2026-06-28' };
+  const [confirmed] = applyPortfolioAssignment([legacy], legacy, 2, facts, asOf('2026-06-28'));
+  const mark = deriveAssignedLotEconomics(confirmed, { mark: quote(48, '2026-06-26'), today: '2026-06-28' });
+  close(mark.combinedPnl, 56.68);
+  assert.equal(historyDaysHeld(confirmed), null);
+  assert.equal(historyPriceAtExpiration(confirmed), null);
+  assert.equal(confirmed.expirationClosePrice, 30);
+  assert.equal(buildPortfolioHistoricalStateSeries([confirmed], 'grossRiskExposure', asOf('2026-06-28')).coverage.excludedUnsafeTerminalTrades, 1);
+  const open = { ...legacy, status: 'open' };
+  assert.throws(() => applyPortfolioAssignment([open], open, 2, facts, asOf('2026-06-28')), /Assignment must fall/);
+});
+
+test('partial early confirmation retains the expired remainder P&L and omits the later close as assignment evidence', () => {
+  const expired = { ...trade(undefined), status: 'expired', resolutionType: 'expired_itm', realizedPnl: -400, contracts: 4 };
+  const facts = { ...assignment([]), date: '2026-05-14', acquiredShares: 100, grossCost: 5000 };
+  const [early, remainder] = applyPortfolioAssignment([expired], expired, 1, facts, asOf('2026-07-01'));
+  close(historyRealizedPnl(remainder), -300);
+  assert.equal(historyPriceAtExpiration({ ...early, expirationClosePrice: 42 }), null);
+  const incomplete = { ...expired, id: 'incomplete', realizedPnl: undefined };
+  assert.equal(buildHistoryAnalytics([expired, incomplete]).counts.expired_itm, 1);
 });

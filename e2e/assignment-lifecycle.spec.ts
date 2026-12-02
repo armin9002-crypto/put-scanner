@@ -29,9 +29,11 @@ test('assignment-only History marks, liquidates and reloads without option expos
   const cloud = await installDeterministicCloudAccount(page, { portfolio: [assigned], watchlist: [] });
   const prices: string[] = [];
   const chains: string[] = [];
+  let failQuote = false;
   page.on('request', request => { if (new URL(request.url()).pathname === '/api/options') chains.push(request.url()); });
   await page.route('**/api/prices?**', route => {
     prices.push(new URL(route.request().url()).searchParams.get('tickers') ?? '');
+    if (failQuote) return route.fulfill({ status: 502, json: { error: 'Synthetic quote failure' } });
     return route.fulfill({ json: { SOXL: { price: 40, priceObservedAt: Date.parse('2026-11-30T18:00:00Z') / 1000, providerMarketTime: Date.parse('2026-11-30T18:00:00Z') / 1000,
       fiveDay: 1, oneMonth: 1, threeMonth: 1 } } });
   });
@@ -49,6 +51,17 @@ test('assignment-only History marks, liquidates and reloads without option expos
   expect(cloud.rows[0].revision).toBe(10);
   expect(cloud.requests.filter(request => request.startsWith('PATCH') && request.includes('portfolio'))).toEqual([]);
   await expect(page.locator('.mobile-position-row:visible, [data-trade-ticker]:visible')).toHaveCount(0);
+  const refresh = page.getByRole('button', { name: 'Refresh market marks', exact: false });
+  await expect(refresh).toBeEnabled();
+  failQuote = true;
+  await refresh.click();
+  await expect(cards).toContainText('Share value · stale');
+  await expect(cards).toContainText('-$43.32');
+  expect(cloud.rows[0].revision).toBe(10);
+  failQuote = false;
+  await refresh.click();
+  await expect(cards).toContainText('Share market value');
+  expect(cloud.rows[0].revision).toBe(10);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
   await history.evaluate(element => element.scrollIntoView({ block: 'start' }));
   await page.screenshot({ path: 'e2e-artifacts/assignment-history-' + info.project.name + '.png' });
@@ -81,22 +94,27 @@ test('assignment-only History marks, liquidates and reloads without option expos
   await page.reload({ waitUntil: 'commit' });
   const restored = await historySection(page, portrait);
   await expect(restored.locator('.portfolio-history-summary-grid')).toContainText('$1,956.68');
-  expect(prices).toEqual(['SOXL']);
+  expect(prices).toEqual(['SOXL', 'SOXL', 'SOXL']);
   expect(chains).toEqual([]);
   expect(cloud.rows[0].revision).toBe(11);
+  expect(cloud.requests.filter(request => request.startsWith('PATCH') && request.includes('portfolio'))).toHaveLength(1);
 });
 
 test('legacy reconciliation is lot-scoped and shares one underlying request with open puts', async ({ page }, info) => {
   await page.clock.setFixedTime(new Date('2026-11-30T18:30:00Z'));
   await installDeterministicMarketApi(page);
   const { assignment: facts, ...base } = assigned;
-  const legacy = { ...base, id: 'legacy', strike: 45, realizedPnl: 200 };
+  const legacy = { ...base, id: 'legacy', strike: 45, realizedPnl: 200, resolvedDate: '2026-10-16' };
   const open = { ...base, id: 'open', contracts: 1, status: 'open', expiration: '2027-01-15' };
   const cloud = await installDeterministicCloudAccount(page, {
     portfolio: [legacy, open, { ...base, assignment: facts }], watchlist: [],
   });
   const requests: URL[] = [];
   page.on('request', request => { if (request.url().includes('/api/')) requests.push(new URL(request.url())); });
+  await page.route('**/api/prices?**', route => route.fulfill({ json: { SOXL: {
+    price: 48, priceObservedAt: Date.parse('2026-11-30T18:00:00Z') / 1000,
+    fiveDay: 1, oneMonth: 1, threeMonth: 1,
+  } } }));
   await page.goto('/portfolio', { waitUntil: 'commit' });
   const portrait = info.project.name.startsWith('portrait-');
   const history = await historySection(page, portrait);
@@ -106,11 +124,16 @@ test('legacy reconciliation is lot-scoped and shares one underlying request with
   await history.getByRole('button', { name: /confirm assignment/i }).click();
   const dialog = page.getByRole('dialog', { name: 'Assigned shares' });
   await expect(dialog.getByLabel('Acquired shares')).toHaveValue('');
+  await expect(dialog.getByLabel('Assignment date (if known)')).toHaveValue('');
+  await dialog.getByRole('button', { name: /Use standard delivery/ }).click();
+  await expect(dialog.getByLabel('Acquired shares')).toHaveValue('200');
   await dialog.getByLabel('Assigned contracts').fill('1');
-  await dialog.getByLabel('Assignment date').fill('2026-10-01');
+  await expect(dialog.getByLabel('Acquired shares')).toHaveValue('');
   await dialog.getByRole('button', { name: /Use standard delivery/ }).click();
   await expect(dialog.getByLabel('Gross acquisition cost ($)')).toHaveValue('4500');
-  await dialog.getByLabel('Basis confirmed through').fill('2026-11-30');
+  await dialog.getByLabel('Acquisition fees ($)').fill('0');
+  await dialog.getByRole('button', { name: /I still hold all these shares/ }).click();
+  await page.screenshot({ path: 'e2e-artifacts/assignment-legacy-' + info.project.name + '.png' });
   await dialog.getByRole('button', { name: 'Confirm assignment' }).click();
   await expect(dialog).toHaveCount(0);
   const stored = cloud.rows[0].payload.data as (typeof assigned & { sourceLotId?: string })[];
@@ -119,7 +142,14 @@ test('legacy reconciliation is lot-scoped and shares one underlying request with
     [1, 'assigned', 100], [1, 'assigned', undefined],
   ]);
   expect(stored.filter(lot => lot.status === 'open').map(lot => lot.id)).toEqual(['open']);
+  expect(slices[0].assignment.date).toBeNull();
   expect(cloud.rows[0].revision).toBe(11);
+  await history.getByLabel('Assigned ownership state').selectOption('holding');
+  await expect(history.locator('.portfolio-history-summary-grid')).toContainText('$528.34');
+  await expect(history).toContainText('Assigned — Holding');
+  await expect(history).toContainText('$528.34');
+  await history.evaluate(element => element.scrollIntoView({ block: 'start' }));
+  await page.screenshot({ path: 'e2e-artifacts/assignment-legacy-marked-' + info.project.name + '.png' });
   expect(requests.filter(url => url.pathname === '/api/prices').map(url => url.searchParams.get('tickers'))).toEqual(['SOXL']);
   const chains = requests.filter(url => url.pathname === '/api/options');
   expect(chains.length).toBeGreaterThan(0);

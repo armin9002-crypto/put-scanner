@@ -81,7 +81,7 @@ export function canonicalHistoricalRealizedDate(trade: PortfolioTrade): string |
 }
 
 export function canonicalHistoricalDaysHeld(trade: PortfolioTrade): number | null {
-  const exitDate = trade.assignment?.date ?? (trade.status === 'expired_price_pending'
+  const exitDate = trade.assignment ? trade.assignment.date : (trade.status === 'expired_price_pending'
     ? trade.expiration
     : canonicalHistoricalRealizedDate(trade));
   return calendarDaysBetween(trade.soldDate, exitDate ?? undefined) ?? null;

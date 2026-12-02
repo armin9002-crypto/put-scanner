@@ -179,9 +179,10 @@ function sourceCompatibleLifecycle(trade: PortfolioTrade): SourceCompatibleLifec
     return {
       status: 'Resolved',
       outcome: 'Assigned',
-      closeDate: trade.assignment?.date ?? trade.resolvedDate ?? trade.closeDate ?? null,
+      closeDate: trade.assignment ? trade.assignment.date : trade.resolvedDate ?? trade.closeDate ?? null,
       closePrice: null,
-      underlyingResolutionPrice: finite(trade.expirationClosePrice),
+      underlyingResolutionPrice: !trade.assignment || trade.assignment.date === (trade.expirationCloseDate ?? trade.expiration)
+        ? finite(trade.expirationClosePrice) : null,
     };
   }
   return {

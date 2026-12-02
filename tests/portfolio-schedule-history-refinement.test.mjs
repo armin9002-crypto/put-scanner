@@ -89,9 +89,9 @@ test('History keeps Schedule parity for density, grouping, semantic values, and 
   assert.match(docs, /safe current\/default `\/options\/TICKER` route/);
 });
 
-test('History defaults grouped views collapsed and keeps the requested headline order', async () => {
+test('History collapses ordinary groups by default and opens explicit assignment views', async () => {
   const source = await read('src/pages/PortfolioPage.tsx');
-  assert.match(source, /collapsedHistoryGroups\[historyGroupKey\(group\)\] \?\? true/);
+  assert.match(source, /collapsedHistoryGroups\[historyGroupKey\(group\)\] \?\? !showingAssignments/);
   assert.match(source, /const isHistoryGroupCollapsed/);
   const cards = source.slice(source.indexOf('portfolio-history-summary-grid'), source.indexOf('portfolio-history-outcome-bar'));
   const labels = ['Realized P&L', 'Total Realized AY', 'Blended Capture', 'Total Historical Notional', 'Resolved Trades', 'Avg. Days Held', 'Wtd. Avg. Entry Delta', 'Wtd. Avg. Entry IV'];

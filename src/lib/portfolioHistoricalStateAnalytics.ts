@@ -84,7 +84,7 @@ function terminalDateForState(trade: PortfolioTrade): string | null {
   const terminal = trade.status === 'closed'
     ? trade.closeDate
     : trade.status === 'assigned'
-      ? trade.assignment?.date ?? trade.resolvedDate ?? trade.closeDate
+      ? (trade.assignment ? trade.assignment.date : trade.resolvedDate ?? trade.closeDate)
       : trade.expiration;
   return parseIsoDate(terminal) == null ? null : terminal!;
 }

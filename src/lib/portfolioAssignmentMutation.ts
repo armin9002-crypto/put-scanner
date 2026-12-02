@@ -37,9 +37,9 @@ export function applyPortfolioAssignment(
   if (!Number.isSafeInteger(contracts) || contracts <= 0 || contracts > previous.contracts) {
     throw new Error('Assigned contracts must be a whole number within this lot.');
   }
-  const validation = validatePortfolioAssignment(assignment, { ...previous, today: usMarketDateIso(now) });
-  if (!validation.valid) throw new Error(validation.errors[0]);
   const source = previous.assignmentSource ?? { contracts: previous.contracts, status: previous.status };
+  const validation = validatePortfolioAssignment(assignment, { ...previous, today: usMarketDateIso(now), allowUnknownDate: source.status === 'assigned' });
+  if (!validation.valid) throw new Error(validation.errors[0]);
   const sourceLotId = previous.sourceLotId ?? previous.id;
   const updatedAt = now.toISOString();
   const assigned: DurablePortfolioTrade = {
@@ -57,12 +57,13 @@ export function applyPortfolioAssignment(
     importedSnapshot: remainderSnapshot(previous, fraction),
     // Opaque legacy assignment P&L belongs to the original quantity. It cannot
     // establish proceeds or realized P&L for this unconfirmed remainder.
-    realizedPnl: undefined, percentCaptured: undefined, premiumCollected: undefined,
+    realizedPnl: source.status === 'expired' && previous.realizedPnl != null ? previous.realizedPnl * fraction : undefined,
+    percentCaptured: undefined, premiumCollected: undefined,
     finalOptionValue: source.status === 'expired' && previous.finalOptionValue != null
       ? previous.finalOptionValue * fraction : undefined,
   };
-  const resolved = source.status === 'assigned'
-    ? remainder : reconcilePortfolioTradeEconomics(null, remainder);
+  const resolved = source.status === 'assigned' ? remainder : reconcilePortfolioTradeEconomics(null, remainder);
+  if (resolved.status === 'expired' && resolved.realizedPnl == null) resolved.realizedPnl = remainder.realizedPnl;
   result.splice(index + 1, 0, resolved);
   return result;
 }

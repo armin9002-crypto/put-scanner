@@ -47,7 +47,7 @@ State observations are sampled daily because exposure and remaining DTE can chan
 
 - Closed: terminal date is `closeDate`.
 - Expired worthless / expired ITM: terminal date is `expiration`.
-- Assigned puts leave the end-of-day option exposure series at confirmed assignment. Legacy records retain their established resolution-date fallback. Remaining shares never enter this series.
+- Assigned puts leave the end-of-day option exposure series at confirmed assignment. Reconciled assignments with an unknown date remain outside the reconstruction and count toward the displayed coverage gap. Unreconciled legacy records retain their established resolution-date fallback. Remaining shares never enter this series.
 - Open: its calculated state is bounded by `expiration`; it cannot remain exposed after expiry.
 - Same-day entry and terminal activity creates no EOD exposure because the terminal boundary is exclusive.
 

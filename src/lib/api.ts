@@ -59,20 +59,21 @@ const networkBatchMembers = new WeakMap<BatchPriceData, ReadonlySet<string>>();
 
 export async function fetchBatchPricesResult(tickers: string[], options: { mode?: RefreshMode; signal?: AbortSignal } = {}): Promise<BatchPriceRequestResult> {
   const normalizedTickers = [...new Set(tickers.map(ticker => ticker.trim().toUpperCase()).filter(Boolean))];
-  const existingBatch = peekMarketData<BatchPriceData>({
+  const readExistingBatch = () => peekMarketData<BatchPriceData>({
     key: BATCH_PRICE_KEY,
     softTtlMs: BATCH_PRICE_SOFT_TTL,
     hardTtlMs: BATCH_PRICE_HARD_TTL,
-    schemaVersion: 6,
+    schemaVersion: 7,
     validator: data => data != null && typeof data === 'object',
   })?.data;
   const result = await requestMarketData<BatchPriceData>({
     key: BATCH_PRICE_KEY,
+    inFlightKey: `${BATCH_PRICE_KEY}:${[...normalizedTickers].sort().join(',')}`,
     source: 'fetchBatchPrices',
     endpoint: 'prices',
     softTtlMs: BATCH_PRICE_SOFT_TTL,
     hardTtlMs: BATCH_PRICE_HARD_TTL,
-    schemaVersion: 6,
+    schemaVersion: 7,
     mode: options.mode ?? 'cache-first',
     allowStaleOnError: true,
     signal: options.signal,
@@ -87,7 +88,7 @@ export async function fetchBatchPricesResult(tickers: string[], options: { mode?
       }
       const data = await res.json();
       if (data.error) throw new Error(data.error);
-      const merged = { ...existingBatch, ...data };
+      const merged = { ...readExistingBatch(), ...data };
       networkBatchMembers.set(merged, new Set(Object.keys(data)));
       return merged;
     },

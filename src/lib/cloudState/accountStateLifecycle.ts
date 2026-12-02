@@ -180,7 +180,7 @@ export class CloudAuthoritativeAccountStateManager {
   private readonly queues: Record<CloudNamespace, CloudNamespaceDocument[]> = {
     portfolio: [], watchlist: [], preferences: [],
   };
-  private readonly processing = new Set<CloudNamespace>();
+  private readonly processing = new Map<CloudNamespace, number>();
   private generation = 0;
   private writeEpoch = 0;
   private snapshot: AccountStateSnapshot = { ...DEFAULT_ACCOUNT_STATE_SNAPSHOT };
@@ -266,7 +266,7 @@ export class CloudAuthoritativeAccountStateManager {
     if (!userId || !cloud || (this.snapshot.phase !== 'ready' && this.snapshot.phase !== 'conflict')) {
       return actionFailure('not_ready', 'Sign in and load your account before restoring a backup.');
     }
-    if (this.processing.size > 0 || this.snapshot.pendingWrites > 0) {
+    if (this.hasProcessingWrites() || this.snapshot.pendingWrites > 0) {
       return actionFailure('write_in_progress', 'Wait for the current account save to finish.');
     }
     const documents = backupDocuments(backup);
@@ -319,7 +319,7 @@ export class CloudAuthoritativeAccountStateManager {
     expectedUser: string | null, original: PortfolioTrade, contracts: number, assignment: PortfolioAssignment,
   ): Promise<void> {
     const { userId, cloud, phase, pendingWrites } = this.snapshot;
-    if (!userId || expectedUser !== userId || !cloud || phase !== 'ready' || pendingWrites || this.processing.size) {
+    if (!userId || expectedUser !== userId || !cloud || phase !== 'ready' || pendingWrites || this.hasProcessingWrites()) {
       throw new Error('Load the account and finish any pending save before recording an assignment.');
     }
     const next = applyPortfolioAssignment(cloud.portfolio.payload.data, original, contracts, assignment, this.now());
@@ -333,11 +333,19 @@ export class CloudAuthoritativeAccountStateManager {
     const memory = readPortfolioTrades(this.storage);
     if (memory.status !== 'ok') throw new Error('Reload Portfolio before recording an assignment.');
     const marks: Record<string, PortfolioMarketData> = {};
+    const remainder = intended.data[cloud.portfolio.payload.data.findIndex(trade => trade.id === original.id) + 1];
     for (const trade of memory.data) {
       if (!trade.latestMarketData) continue;
       if (trade.id !== original.id) marks[trade.id] = trade.latestMarketData;
-      else if (trade.assignment && trade.latestMarketData.assignmentMark && validatePortfolioAssignment(assignment).remainingShares) {
+      else if (trade.assignment && trade.latestMarketData.assignmentMark && validatePortfolioAssignment(assignment, {
+        allowUnknownDate: trade.assignmentSource?.status === 'assigned',
+      }).remainingShares) {
         marks[trade.id] = { assignmentMark: trade.latestMarketData.assignmentMark };
+      }
+      if (trade.id === original.id && trade.status === 'open' && contracts < original.contracts && remainder?.status === 'open') {
+        const optionMarket = { ...trade.latestMarketData };
+        delete optionMarket.assignmentMark;
+        marks[remainder.id] = optionMarket;
       }
     }
     this.storage.setWritable(false);
@@ -385,7 +393,7 @@ export class CloudAuthoritativeAccountStateManager {
     if (!userId || !cloud || this.snapshot.phase !== 'ready') {
       return historicalImportFailure('not_ready', 'Sign in and load your account before importing historical lots.');
     }
-    if (this.processing.size > 0 || this.snapshot.pendingWrites > 0 || CLOUD_STATE_NAMESPACES.some(namespace => this.queues[namespace].length > 0)) {
+    if (this.hasProcessingWrites() || this.snapshot.pendingWrites > 0 || CLOUD_STATE_NAMESPACES.some(namespace => this.queues[namespace].length > 0)) {
       return historicalImportFailure('write_in_progress', 'Wait for the current account save to finish.');
     }
     if (!Number.isSafeInteger(request.reviewPortfolioRevision) || request.reviewPortfolioRevision <= 0 || request.trades.length === 0) {
@@ -504,6 +512,9 @@ export class CloudAuthoritativeAccountStateManager {
     if (!update.ok) {
       if (update.error.code === 'conflict') {
         const conflictRead = await client.fetchAllUserState();
+        if (writeEpoch !== this.writeEpoch || this.snapshot.userId !== userId) {
+          return historicalImportFailure('account_changed', 'The signed-in account changed before import verification completed.');
+        }
         const conflictCloud = conflictRead.ok && conflictRead.value.status === 'complete' ? conflictRead.value.state : latest;
         this.storage.replace(allMemoryEntries(conflictCloud), true);
         this.setSnapshot({
@@ -633,10 +644,14 @@ export class CloudAuthoritativeAccountStateManager {
     }
   }
 
+  private hasProcessingWrites(): boolean {
+    return CLOUD_STATE_NAMESPACES.some(namespace => this.processing.get(namespace) === this.writeEpoch);
+  }
+
   private async processQueue(namespace: CloudNamespace, userId: string): Promise<void> {
-    if (this.processing.has(namespace)) return;
-    this.processing.add(namespace);
     const writeEpoch = this.writeEpoch;
+    if (this.processing.get(namespace) === writeEpoch) return;
+    this.processing.set(namespace, writeEpoch);
     const client = this.clientForUser(userId);
     try {
       while (this.queues[namespace].length > 0) {
@@ -671,16 +686,18 @@ export class CloudAuthoritativeAccountStateManager {
         });
       }
     } finally {
-      this.processing.delete(namespace);
+      if (this.processing.get(namespace) === writeEpoch) this.processing.delete(namespace);
     }
   }
 
   private async recoverAfterWriteFailure(namespace: CloudNamespace, conflict: boolean): Promise<void> {
     const { userId, cloud } = this.snapshot;
     if (!userId || !cloud) return;
-    this.writeEpoch += 1;
+    const writeEpoch = ++this.writeEpoch;
     this.clearQueues();
+    this.storage.setWritable(false);
     const latest = await this.clientForUser(userId).fetchNamespace(namespace);
+    if (writeEpoch !== this.writeEpoch || this.snapshot.userId !== userId) return;
     let nextCloud = cloud;
     if (latest.ok && latest.value) nextCloud = { ...cloud, [namespace]: latest.value } as CloudStateSet;
     this.storage.replace(allMemoryEntries(nextCloud), true);

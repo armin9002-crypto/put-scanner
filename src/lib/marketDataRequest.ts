@@ -33,6 +33,7 @@ export interface MarketDataRequestResult<T> {
 
 interface MarketDataRequestOptions<T> {
   key: string;
+  inFlightKey?: string;
   source: string;
   endpoint: RequestEndpoint;
   softTtlMs: number;
@@ -296,12 +297,13 @@ export async function requestMarketData<T>(options: MarketDataRequestOptions<T>)
     throw new Error(`Market data temporarily unavailable for ${options.endpoint}; retry shortly.`);
   }
 
-  const existing = inFlight.get(options.key);
+  const inFlightKey = options.inFlightKey ?? options.key;
+  const existing = inFlight.get(inFlightKey);
   if (existing && !existing.controller.signal.aborted) {
     recordRequestDiagnostic(options.endpoint, 'deduped', options.source);
     return consumeInFlight<T>(existing, options.signal, true);
   }
-  if (existing) inFlight.delete(options.key);
+  if (existing) inFlight.delete(inFlightKey);
 
   const startedAt = Date.now();
   const controller = new AbortController();
@@ -349,11 +351,11 @@ export async function requestMarketData<T>(options: MarketDataRequestOptions<T>)
     } finally {
       clearTimeout(timeout);
       entry.settled = true;
-      if (inFlight.get(options.key) === entry) inFlight.delete(options.key);
+      if (inFlight.get(inFlightKey) === entry) inFlight.delete(inFlightKey);
     }
   })();
   entry.promise = promise as Promise<MarketDataRequestResult<unknown>>;
-  inFlight.set(options.key, entry);
+  inFlight.set(inFlightKey, entry);
   return consumeInFlight<T>(entry, options.signal, false);
 }
 

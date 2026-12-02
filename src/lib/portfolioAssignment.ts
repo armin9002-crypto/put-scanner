@@ -8,7 +8,7 @@ export type PortfolioAssignmentEvent =
   | { kind: 'split'; date: string; numerator: number; denominator: number };
 
 export interface PortfolioAssignment {
-  date: string;
+  date: string | null;
   acquiredShares: number;
   grossCost: number;
   acquisitionFees: number;
@@ -23,7 +23,7 @@ export interface AssignmentMark {
   stale: boolean;
 }
 
-type AssignmentDates = { soldDate?: string; expiration?: string; today?: string };
+type AssignmentDates = { soldDate?: string; expiration?: string; today?: string; allowUnknownDate?: boolean };
 type MarketCoverage = 'unavailable' | 'incompatible' | 'uncovered' | 'available';
 
 export function isAssignmentIsoDate(value: unknown): value is string {
@@ -57,12 +57,14 @@ export function validatePortfolioAssignment(assignment: PortfolioAssignment, dat
     || !money(assignment.acquisitionFees) || !Number.isFinite(assignment.grossCost + assignment.acquisitionFees)) {
     errors.push('Enter the acquired share quantity, positive gross cost and acquisition fees from the broker.');
   }
-  if (!isAssignmentIsoDate(assignment?.date) || (dates.expiration && assignment.date > dates.expiration)
-    || (dates.soldDate && assignment.date < dates.soldDate) || (dates.today && assignment.date > dates.today)) {
+  const date = assignment?.date;
+  if (!(date === null && dates.allowUnknownDate) && (!isAssignmentIsoDate(date)
+    || (dates.expiration && date > dates.expiration) || (dates.soldDate && date < dates.soldDate)
+    || (dates.today && date > dates.today))) {
     errors.push('Assignment must fall between the put sale and expiration and be on or before today.');
   }
   let shares = assignment?.acquiredShares;
-  let lastDate = assignment?.date;
+  let lastDate = date ?? dates.soldDate ?? '';
   if (!Array.isArray(assignment?.events)) errors.push('A dated disposition and split history is required.');
   for (const event of Array.isArray(assignment?.events) ? assignment.events : []) {
     if (!event || !isAssignmentIsoDate(event.date) || event.date < lastDate || shares <= 0) {
@@ -112,17 +114,18 @@ export interface AssignmentSaleEconomics {
   allocatedGrossRisk: number;
   realizedPnl: number;
   investmentHoldingDays: number;
-  assignmentHoldingDays: number;
+  assignmentHoldingDays: number | null;
   annualizedReturn: number | null;
 }
 
-function assessMark(mark: AssignmentMark | null, assignment: PortfolioAssignment, marketDate: string): MarketCoverage {
+export function assessAssignmentMark(mark: AssignmentMark | null, assignment: PortfolioAssignment, expiration: string, marketDate: string): MarketCoverage {
   if (!mark) return 'unavailable';
   if (!money(mark.price) || mark.price <= 0 || !isAssignmentIsoDate(mark.basisDate)
     || !Number.isFinite(Date.parse(mark.observedAt)) || usMarketDateIso(mark.observedAt) !== mark.basisDate
     || mark.basisDate > marketDate) return 'incompatible';
-  const lastEvent = assignment.events[assignment.events.length - 1];
-  if (mark.basisDate < (lastEvent?.date ?? assignment.date)) return 'incompatible';
+  let basisFrom = assignment.date ?? [expiration, assignment.basisConfirmedThrough, assignment.events[0]?.date ?? expiration].sort()[0];
+  for (const event of assignment.events) if (event.kind === 'split') basisFrom = event.date;
+  if (mark.basisDate < basisFrom) return 'incompatible';
   return mark.basisDate > assignment.basisConfirmedThrough ? 'uncovered' : 'available';
 }
 
@@ -130,7 +133,9 @@ export function deriveAssignedLotEconomics(
   trade: PortfolioTrade, options: { marketDate?: string; mark?: AssignmentMark | null; today?: string } = {},
 ) {
   const assignment = getPortfolioAssignment(trade);
-  if (!assignment || !validatePortfolioAssignment(assignment, { ...trade, today: options.today }).valid) return null;
+  if (!assignment || !validatePortfolioAssignment(assignment, {
+    ...trade, today: options.today, allowUnknownDate: trade.assignmentSource?.status === 'assigned',
+  }).valid) return null;
   const premium = calculatePremiumCollected(trade);
   if (premium == null) return null;
   const acquiredEconomicBasis = assignment.grossCost + assignment.acquisitionFees - premium;
@@ -156,7 +161,7 @@ export function deriveAssignedLotEconomics(
       ? (pnl / allocatedGrossRisk) * (365 / investmentHoldingDays) : null;
     sales.push({ date: event.date, shares: event.shares, grossProceeds, netProceeds, allocatedEconomicBasis,
       allocatedGrossRisk, realizedPnl: pnl, investmentHoldingDays,
-      assignmentHoldingDays: assignmentDaysBetween(assignment.date, event.date),
+      assignmentHoldingDays: assignment.date ? assignmentDaysBetween(assignment.date, event.date) : null,
       annualizedReturn: Number.isFinite(annualizedReturn) ? annualizedReturn : null });
     remainingShares = nextShares;
     remainingEconomicBasis -= allocatedEconomicBasis;
@@ -166,7 +171,7 @@ export function deriveAssignedLotEconomics(
   if (![acquiredEconomicBasis, remainingGrossRisk, remainingEconomicBasis, realizedPnl].every(Number.isFinite)) return null;
   const marketDate = options.marketDate ?? options.today ?? usMarketDateIso();
   const candidate = remainingShares === 0 ? null : (options.mark === undefined ? trade.latestMarketData?.assignmentMark ?? null : options.mark);
-  const markCoverage = assessMark(candidate, assignment, marketDate);
+  const markCoverage = assessAssignmentMark(candidate, assignment, trade.expiration, marketDate);
   const mark = markCoverage === 'available' && candidate
     ? { ...candidate, stale: candidate.stale || elapsedUsEquityTradingSessions(candidate.basisDate, marketDate) > 0 } : null;
   const value = remainingShares === 0 ? 0 : mark ? remainingShares * mark.price : null;

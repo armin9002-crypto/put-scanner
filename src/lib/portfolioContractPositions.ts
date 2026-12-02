@@ -143,7 +143,8 @@ function buildPosition(lots: PortfolioTrade[], markBasis: MarkBasis | null): Por
   const grossRisk = sumComplete(orderedLots.map(calculateEquityAtRisk));
   const netCapitalRisk = sumComplete(orderedLots.map(calculateNetCapitalAtRisk));
   const entryDate = dateRange(orderedLots.map(lot => lot.soldDate));
-  const resolvedDate = dateRange(orderedLots.map(lot => lot.assignment?.date ?? lot.closeDate ?? lot.resolvedDate ?? (lot.status === 'expired' ? lot.expiration : undefined)));
+  const resolvedDate = dateRange(orderedLots.map(lot => lot.assignment ? lot.assignment.date ?? undefined
+    : lot.closeDate ?? lot.resolvedDate ?? (lot.status === 'expired' ? lot.expiration : undefined)));
   const history = buildHistoryGroupAggregates(orderedLots);
   const outcomes = [...new Set(orderedLots.map(historyOutcomeLabel))];
   const outcomeLabel = orderedLots.every(lot => lot.status === 'open') ? 'Open' : outcomes.length === 1 ? outcomes[0] : 'Mixed';

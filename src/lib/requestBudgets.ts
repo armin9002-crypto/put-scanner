@@ -8,6 +8,7 @@ export type RequestBudgetWorkflow =
   | 'screener-full-scan'
   | 'watchlist-refresh'
   | 'portfolio-refresh'
+  | 'portfolio-assignment-mark'
   | 'portfolio-rolling-historical-analytics'
   | 'portfolio-entry-delta-capture'
   | 'portfolio-historical-expiration-save'
@@ -80,6 +81,12 @@ export const REQUEST_BUDGET_LEDGER: Record<RequestBudgetWorkflow, RequestBudgetL
     ceiling: { browserRequests: 3, functionInvocations: 3, providerAcquisitions: 3 },
     providerHttpAttemptCeiling: 13,
     fixture: 'two unique eligible tickers in one price batch and two unique open-trade option chains; assigned-share holdings use that batch only and add no chains',
+  },
+  'portfolio-assignment-mark': {
+    expected: { browserRequests: 0, functionInvocations: 0, providerAcquisitions: 0 },
+    ceiling: { browserRequests: 1, functionInvocations: 1, providerAcquisitions: 1 },
+    providerHttpAttemptCeiling: 6,
+    fixture: 'verified assignment with remaining shares uses a cached underlying quote or one targeted prices request; liquidations do not refresh',
   },
   'portfolio-rolling-historical-analytics': {
     expected: { browserRequests: 0, functionInvocations: 0, providerAcquisitions: 0 },
