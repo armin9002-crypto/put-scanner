@@ -65,6 +65,8 @@ export const HISTORY_MOBILE_SORT_OPTIONS = HISTORY_SORT_OPTIONS.filter(option =>
 
 type HistorySortValue = number | string | null;
 
+type HistorySortAccessor = typeof getHistorySortValue;
+
 function finite(value: unknown): number | null {
   return isFiniteNumber(value) ? value : null;
 }
@@ -103,19 +105,21 @@ export function compareHistoryTrades(
   b: PortfolioTrade,
   field: HistorySortField,
   direction: HistorySortDirection,
+  valueFor: HistorySortAccessor = getHistorySortValue,
 ): number {
-  return compareNullableValue(getHistorySortValue(a, field), getHistorySortValue(b, field), direction);
+  return compareNullableValue(valueFor(a, field), valueFor(b, field), direction);
 }
 
 export function sortHistoryTrades(
   trades: PortfolioTrade[],
   field: HistorySortField | null,
   direction: HistorySortDirection,
+  valueFor?: HistorySortAccessor,
 ): PortfolioTrade[] {
   if (field == null) return [...trades];
   return trades
     .map((trade, originalIndex) => ({ trade, originalIndex }))
-    .sort((a, b) => compareHistoryTrades(a.trade, b.trade, field, direction) || a.originalIndex - b.originalIndex)
+    .sort((a, b) => compareHistoryTrades(a.trade, b.trade, field, direction, valueFor) || a.originalIndex - b.originalIndex)
     .map(item => item.trade);
 }
 
@@ -123,13 +127,14 @@ export function sortHistoryTrades(
  * History group identity and order remain canonical. Only child rows are sorted.
  * This keeps group subtotals, disclosure state, and grouping semantics intact.
  */
-export function sortHistoryGroups(
-  groups: HistoryGroup[],
+export function sortHistoryGroups<Group extends HistoryGroup>(
+  groups: Group[],
   field: HistorySortField | null,
   direction: HistorySortDirection,
-): HistoryGroup[] {
+  valueFor?: HistorySortAccessor,
+): Group[] {
   return groups.map(group => ({
     ...group,
-    trades: sortHistoryTrades(group.trades, field, direction),
+    trades: sortHistoryTrades(group.trades, field, direction, valueFor),
   }));
 }

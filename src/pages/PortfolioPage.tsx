@@ -11,6 +11,8 @@ import type { OptionsChainData } from '../lib/types';
 import { isOptionContractIntegrityInvalid } from '../lib/optionMarketIntegrity';
 import { getOptionLastTradeFreshness } from '../lib/optionLastTradeFreshness';
 import { acquireOptionChains, canonicalOptionChainKey } from '../lib/optionChainRequests';
+import { mapWithConcurrency } from '../../shared/concurrency.js';
+import { acquireAssignmentBasisEvidence, assignmentBasisStartDate, verifyAssignmentBasisEvidence, type AssignmentBasisEvidence } from '../lib/assignmentBasisVerification';
 import { normalizeMarketTimestamp } from '../lib/marketTimestamp';
 import { formatCurrency, formatDate, formatOptionPrice, formatPercent, formatPercentPoints, normalizeTimestampMs } from '../lib/format';
 import { calculateDte, calculateMoneyness, calculateVolumeOpenInterestRatio, calculateYieldPercent, isFiniteNumber, sanitizePositive } from '../lib/optionMetrics';
@@ -78,7 +80,6 @@ import {
   buildExpirationPeriodRealizedPnl,
   buildRealizedHistoryChartScale,
   filterHistoryTrades,
-  getRealizedHistoryMetricValue,
   historyDaysHeld,
   historyEntryNominalYield,
   historyEntryIv,
@@ -91,6 +92,7 @@ import {
   historyPriceAtExpiration,
   historyRealizedIrr,
   historyRealizedPnl,
+  type HistoryGroup,
   type HistoryGroupMode,
   type HistoryOutcome,
   type RealizedHistoryMetric,
@@ -114,6 +116,7 @@ import {
   HISTORY_SORT_OPTIONS,
   HISTORY_MOBILE_SORT_OPTIONS,
   sortHistoryGroups,
+  getHistorySortValue,
   type HistorySortDirection,
   type HistorySortField,
 } from '../lib/portfolioHistorySorting';
@@ -163,21 +166,55 @@ import { useBlockingOverlayBehavior } from '../lib/blockingOverlay';
 import PortfolioAssignmentManager from '../components/PortfolioAssignmentManager';
 import { deriveAssignedLotEconomics, summarizeAssignedHoldings, type PortfolioAssignment } from '../lib/portfolioAssignment';
 
+import {
+  buildAssignedShareStrategyAggregates, buildAssignedShareStrategyCohorts, buildAssignedShareStrategyGroups,
+  deriveAssignedShareStrategyRow, hasConfirmedAssignedHolding,
+} from '../lib/portfolioHistoryStrategy';
+
+type HistoryMetricsMode = NonNullable<PortfolioOriginPresentation['historyMetricsMode']>;
+type StrategyPerformance = ReturnType<typeof deriveAssignedShareStrategyRow>;
+
 const OptionDetailDrawer = lazy(() => import('../components/OptionDetailDrawer'));
 const PortfolioHistoricalExcelImportModal = lazy(() => import('../components/PortfolioHistoricalExcelImportModal'));
 const DataBackupModal = lazy(() => import('../components/DataBackupModal'));
 
-function markAssignedShares(trade: PortfolioTrade, result: BatchPriceRequestResult | null, attemptedAt: string) {
-  const ticker = trade.ticker.trim().toUpperCase();
+function assignedShareQuote(result: BatchPriceRequestResult | null, ticker: string, attemptedAt: string) {
   const quote = result?.data[ticker];
   const timestamp = normalizeMarketTimestamp(quote?.priceObservedAt);
   const observedAt = timestamp == null ? attemptedAt : new Date(timestamp).toISOString();
   const returned = result?.cacheSource !== 'network' || result.networkTickers?.has(ticker);
-  const price = timestamp == null || !returned ? null : sanitizePositive(quote?.price);
-  const marked = applyTransientAssignedShareMark(trade, {
-    price, observedAt, attemptedAt, basisDate: usMarketDateIso(observedAt), stale: result?.freshness !== 'fresh' || result.staleFallbackUsed,
-  });
-  return { marked, unavailable: price == null || !deriveAssignedLotEconomics(marked)?.mark };
+  const price = timestamp == null || timestamp > Date.parse(attemptedAt) || quote?.providerSymbol !== ticker || !returned ? null : sanitizePositive(quote?.price);
+  return { price, observedAt, attemptedAt, basisDate: usMarketDateIso(observedAt), stale: result?.freshness !== 'fresh' || result.staleFallbackUsed };
+}
+
+async function collectAssignmentEvidence(
+  holdings: PortfolioTrade[], result: BatchPriceRequestResult | null, signal: AbortSignal,
+) {
+  const ranges = new Map<string, { from: string; through: string }>();
+  const attemptedAt = new Date().toISOString();
+  for (const trade of holdings) {
+    const ticker = trade.ticker.trim().toUpperCase();
+    const quote = assignedShareQuote(result, ticker, attemptedAt);
+    if (!trade.assignment || !quote.price || quote.stale || quote.basisDate <= trade.assignment.basisConfirmedThrough) continue;
+    const from = assignmentBasisStartDate(trade.assignment.basisConfirmedThrough);
+    const current = ranges.get(ticker);
+    if (from && (!current || from < current.from)) ranges.set(ticker, { from, through: quote.basisDate });
+  }
+  const evidence = new Map<string, AssignmentBasisEvidence>();
+  await mapWithConcurrency([...ranges], 3, async ([ticker, range]) => {
+    const interval = await acquireAssignmentBasisEvidence(ticker, range.from, range.through, { signal });
+    evidence.set(ticker, interval);
+  }, { signal });
+  return evidence;
+}
+
+function markAssignedShares(trade: PortfolioTrade, result: BatchPriceRequestResult | null, evidence: Map<string, AssignmentBasisEvidence>) {
+  const ticker = trade.ticker.trim().toUpperCase();
+  const quote = assignedShareQuote(result, ticker, new Date().toISOString());
+  const basisVerdict = trade.assignment && quote.basisDate > trade.assignment.basisConfirmedThrough
+    ? verifyAssignmentBasisEvidence(trade.assignment, ticker, quote.basisDate, evidence.get(ticker)) : undefined;
+  const marked = applyTransientAssignedShareMark(trade, { ...quote, basisVerdict });
+  return { marked, unavailable: !quote.price || basisVerdict?.status === 'unavailable' || !deriveAssignedLotEconomics(marked)?.mark };
 }
 const PortfolioMaintenanceModal = lazy(() => import('../components/PortfolioMaintenanceModal'));
 const DASH = '\u2014';
@@ -1542,6 +1579,7 @@ export default function PortfolioPage() {
   const [mobilePositionControlsOpen, setMobilePositionControlsOpen] = useState(false);
   const [mobileHistoryOpen, setMobileHistoryOpen] = useState(false);
   const [onlyShowEtfs, setOnlyShowEtfs] = useState(true);
+  const [historyMetricsChoice, setHistoryMetricsChoice] = useState<HistoryMetricsMode>();
   const [historyOutcomeFilter, setHistoryOutcomeFilter] = useState<HistoryOutcome>('all');
   const [historyGroupMode, setHistoryGroupMode] = useState<HistoryGroupMode>('year');
   const [collapsedHistoryGroups, setCollapsedHistoryGroups] = useState<Record<string, boolean>>({});
@@ -1561,6 +1599,7 @@ export default function PortfolioPage() {
       analyticsExpanded,
       mobileHistoryOpen,
       onlyShowEtfs,
+      historyMetricsMode: historyMetricsChoice,
       historyOutcomeFilter,
       historyGroupMode,
       historySortField,
@@ -1569,7 +1608,7 @@ export default function PortfolioPage() {
       historicalMetric,
       historicalWindowMonths,
     } satisfies PortfolioOriginPresentation,
-  }), [analyticsExpanded, compactCollapsedHistoryGroups, groupMode, historicalMetric, historicalWindowMonths, historyGroupMode, historyOutcomeFilter, historySortDir, historySortField, mobileAnalytics, mobileHistoryOpen, onlyShowEtfs, sortDir, sortField]);
+  }), [analyticsExpanded, compactCollapsedHistoryGroups, groupMode, historicalMetric, historicalWindowMonths, historyGroupMode, historyMetricsChoice, historyOutcomeFilter, historySortDir, historySortField, mobileAnalytics, mobileHistoryOpen, onlyShowEtfs, sortDir, sortField]);
   const scheduleRef = useRef<HTMLDivElement | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const quoteRefreshInFlightRef = useRef(false);
@@ -1592,6 +1631,7 @@ export default function PortfolioPage() {
     setAnalyticsExpanded(presentation.analyticsExpanded);
     setMobileHistoryOpen(presentation.mobileHistoryOpen);
     if (presentation.onlyShowEtfs != null) setOnlyShowEtfs(presentation.onlyShowEtfs);
+    setHistoryMetricsChoice(presentation.historyMetricsMode);
     if (presentation.historyOutcomeFilter != null) setHistoryOutcomeFilter(presentation.historyOutcomeFilter);
     if (presentation.historyGroupMode != null) setHistoryGroupMode(presentation.historyGroupMode);
     if (presentation.historySortField !== undefined) setHistorySortField(presentation.historySortField as HistorySortField | null);
@@ -1631,7 +1671,20 @@ export default function PortfolioPage() {
   const historyInstrumentScope = useMemo(() => buildHistoryInstrumentScope(allArchivedTrades, onlyShowEtfs), [allArchivedTrades, onlyShowEtfs]);
   const scopedArchivedTrades = historyInstrumentScope.trades;
   const scopedHistoryTrades = useMemo(() => buildHistoryInstrumentScope(trades, onlyShowEtfs).trades, [onlyShowEtfs, trades]);
-  const archiveSummary = useMemo(() => buildArchiveSummary(scopedArchivedTrades), [scopedArchivedTrades]);
+  const automaticHistoryMode = useMemo(() => hasConfirmedAssignedHolding(allArchivedTrades) ? 'shares' : 'options', [allArchivedTrades]);
+  const historyMetricsMode = historyMetricsChoice ?? automaticHistoryMode;
+  const mobileHistoryPopulation = useMemo(() => filterHistoryTrades(scopedArchivedTrades, historyOutcomeFilter), [scopedArchivedTrades, historyOutcomeFilter]);
+  const mobileHistoryCaption = useMemo(() => {
+    if (!isPhone) return '';
+    const positions = buildHistoricalContractPositions(mobileHistoryPopulation).length;
+    const population = `${positions} positions · ${mobileHistoryPopulation.length} entries`;
+    if (historyMetricsMode === 'shares') {
+      const metrics = buildAssignedShareStrategyAggregates(mobileHistoryPopulation);
+      return `${population} · ${formatCurrency(metrics.pnl)} total P&L${strategyCoverage(metrics)}`;
+    }
+    const summary = buildArchiveSummary(mobileHistoryPopulation);
+    return `${population} · ${formatCurrency(summary.realizedPnl, 0)} ${summary.resolvedTrades < mobileHistoryPopulation.length ? 'known realized' : 'realized'}`;
+  }, [isPhone, mobileHistoryPopulation, historyMetricsMode]);
   const markSummary = useMemo(() => calculatePortfolioMarkSummary(valuationLots, markBasis), [valuationLots, markBasis]);
   const currentAyCoverage = useMemo(() => calculatePortfolioCurrentAyCoverage(valuationLots, markBasis), [valuationLots, markBasis]);
   const maintenanceAssessment = useMemo(() => assessPortfolioMaintenance(trades), [trades]);
@@ -1985,10 +2038,14 @@ export default function PortfolioPage() {
     assignmentQuoteAbortRef.current?.abort();
     const controller = new AbortController();
     assignmentQuoteAbortRef.current = controller;
-    void fetchBatchPricesResult([saved.ticker], { signal: controller.signal }).catch(() => null).then(result => {
+    void fetchBatchPricesResult([saved.ticker], { signal: controller.signal }).catch(() => null).then(async result => {
       if (controller.signal.aborted) return;
-      const { marked } = markAssignedShares(saved, result, new Date().toISOString());
+      const evidence = await collectAssignmentEvidence([saved], result, controller.signal);
+      if (controller.signal.aborted) return;
+      const { marked } = markAssignedShares(saved, result, evidence);
       persistTrades(mergePortfolioMarketRefresh(loadPortfolioTrades(), [marked]));
+    }).catch(() => {
+      if (!controller.signal.aborted) setRefreshWarning(true);
     }).finally(() => {
       if (assignmentQuoteAbortRef.current === controller) assignmentQuoteAbortRef.current = null;
     });
@@ -2036,13 +2093,15 @@ export default function PortfolioPage() {
         const timestamp = isoToUnixSeconds(trade.expiration);
         return timestamp == null ? null : { ticker: trade.ticker, expirationTimestamp: timestamp };
       }).filter((item): item is { ticker: string; expirationTimestamp: number } => item != null);
-      const acquired = requestItems.length > 0
-        ? await acquireOptionChains<OptionsChainData>(requestItems, {
+      const [evidence, acquired] = await Promise.all([
+        collectAssignmentEvidence(assignedHoldings, batchPriceResult, controller.signal),
+        requestItems.length > 0 ? acquireOptionChains<OptionsChainData>(requestItems, {
           source: 'Portfolio:refreshOpenTrades',
           limit: 3,
           fetchChain: (ticker, timestamp) => acquirePortfolioValuationChain(() => fetchOptions(ticker, timestamp, { source: 'Portfolio:refreshOpenTrades', refreshMode: 'revalidate', signal: controller.signal })),
         })
-        : { byKey: new Map<string, OptionsChainData>(), failedKeys: new Set<string>() };
+        : { byKey: new Map<string, OptionsChainData>(), failedKeys: new Set<string>() },
+      ]);
       const optionsByKey = acquired.byKey;
       const failedKeys = new Set(acquired.failedKeys);
       acquired.byKey.forEach((data, key) => {
@@ -2051,7 +2110,7 @@ export default function PortfolioPage() {
 
       const refreshed = sweepTrades.map(trade => {
         if (hasRefreshableAssignedShares(trade)) {
-          const { marked, unavailable } = markAssignedShares(trade, batchPriceResult, new Date().toISOString());
+          const { marked, unavailable } = markAssignedShares(trade, batchPriceResult, evidence);
           partialFailure ||= unavailable;
           return marked;
         }
@@ -2385,7 +2444,7 @@ export default function PortfolioPage() {
 
             {openPositions.length > 0 && <section className="portfolio-analytics-section border-t px-3.5 py-2" style={{ borderColor: 'var(--border)' }}><button type="button" onClick={() => setAnalyticsExpanded(expanded => !expanded)} aria-expanded={analyticsExpanded} aria-controls="portfolio-analytics-content" className="portfolio-analytics-disclosure pressable flex min-h-11 w-full items-center justify-between text-left"><span><h2 className="text-[16px] font-semibold" style={{ color: 'var(--text)' }}>Portfolio Analytics</h2><span className="portfolio-analytics-disclosure__hint">Concentration, timing, and policy signals</span></span><ChevronDown className={`h-4 w-4 transition-transform ${analyticsExpanded ? 'rotate-180' : ''}`} style={{ color: 'var(--text-muted)' }} aria-hidden="true" /></button><div id="portfolio-analytics-content">{analyticsExpanded && <div className="portfolio-analytics-content pb-2"><MobileSegmentedControl value={mobileAnalytics} onChange={setMobileAnalytics} label="Portfolio analytics" options={[{ value: 'maturity', label: 'Maturity' }, { value: 'ticker', label: 'Exposure' }, { value: 'attention', label: 'Attention' }, { value: 'close', label: 'Close' }]} /><div className="mt-2">{mobileAnalytics === 'maturity' && <CompactExposureBars title="Maturity Wall" groups={groupByExpiration(openPositions, markBasis)} labelFormatter={formatShortDate} emptyLabel="No maturities." onGroupClick={drillToExpiration} />}{mobileAnalytics === 'ticker' && <ConcentrationBars title="Exposure by Ticker" groups={groupByTicker(openPositions, markBasis)} totalGrossRisk={sumValues(openPositions.map(calculateEquityAtRisk))} maxItems={8} onGroupClick={drillToTicker} />}{mobileAnalytics === 'attention' && <NeedsAttentionList items={buildNeedsAttention(openPositions).slice(0, 5)} onDetailsClick={openDrawer} onNavigate={drillToTrade} optionsNavigationState={optionsNavigationState} onOptionsNavigate={navigateToPortfolioOptions} />}{mobileAnalytics === 'close' && <CloseCandidatesCard candidates={buildCloseCandidates(openPositions, markBasis).slice(0, 5)} onNavigate={drillToTrade} optionsNavigationState={optionsNavigationState} onOptionsNavigate={navigateToPortfolioOptions} />}</div></div>}</div></section>}
 
-            {allArchivedTrades.length > 0 && <section className="border-t px-3.5 py-3" style={{ borderColor: 'var(--border)' }}><button type="button" onClick={() => setMobileHistoryOpen(current => !current)} className="pressable flex min-h-11 w-full items-center justify-between text-left" aria-expanded={mobileHistoryOpen}><span><b className="block text-[15px]" style={{ color: 'var(--text)' }}>History</b><span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>{buildHistoricalContractPositions(scopedArchivedTrades).length} positions · {scopedArchivedTrades.length} entries · {formatCurrency(archiveSummary.realizedPnl, 0)} {archiveSummary.resolvedTrades < scopedArchivedTrades.length ? 'known realized' : 'realized'}</span></span><ChevronDown className={`h-4 w-4 transition-transform ${mobileHistoryOpen ? 'rotate-180' : ''}`} /></button>{mobileHistoryOpen && <ArchiveHistorySection mobileLayout rollingTrades={scopedHistoryTrades} trades={scopedArchivedTrades} onlyShowEtfs={onlyShowEtfs} onOnlyShowEtfsChange={setOnlyShowEtfs} excludedUnknownTickers={historyInstrumentScope.excludedUnknownTickers} resolvingIds={resolvingArchiveIds} onRetryResolve={handleRetryResolve} onManualExpirationClose={handleManualExpirationClose} onRequestWorthlessConfirmation={setWorthlessConfirmationTrade} onManageAssignment={setAssignmentManagerTrade} onEdit={editContractPosition} onDelete={requestDeleteTrade} optionsNavigationState={optionsNavigationState} onOptionsNavigate={navigateToPortfolioOptions} outcomeFilter={historyOutcomeFilter} onOutcomeFilterChange={setHistoryOutcomeFilter} historyGroupMode={historyGroupMode} onHistoryGroupModeChange={setHistoryGroupMode} collapsedHistoryGroups={collapsedHistoryGroups} onCollapsedHistoryGroupsChange={setCollapsedHistoryGroups} historySortField={historySortField} onHistorySortFieldChange={setHistorySortField} historySortDir={historySortDir} onHistorySortDirChange={setHistorySortDir} historicalMetric={historicalMetric} onHistoricalMetricChange={setHistoricalMetric} historicalWindowMonths={historicalWindowMonths} onHistoricalWindowMonthsChange={setHistoricalWindowMonths} />}</section>}
+            {allArchivedTrades.length > 0 && <section className="border-t px-3.5 py-3" style={{ borderColor: 'var(--border)' }}><button type="button" onClick={() => setMobileHistoryOpen(current => !current)} className="pressable flex min-h-11 w-full items-center justify-between text-left" aria-expanded={mobileHistoryOpen}><span><b className="block text-[15px]" style={{ color: 'var(--text)' }}>History</b><span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>{mobileHistoryCaption}</span></span><ChevronDown className={`h-4 w-4 transition-transform ${mobileHistoryOpen ? 'rotate-180' : ''}`} /></button>{mobileHistoryOpen && <ArchiveHistorySection metricsMode={historyMetricsMode} onMetricsModeChange={setHistoryMetricsChoice} mobileLayout rollingTrades={scopedHistoryTrades} trades={scopedArchivedTrades} onlyShowEtfs={onlyShowEtfs} onOnlyShowEtfsChange={setOnlyShowEtfs} excludedUnknownTickers={historyInstrumentScope.excludedUnknownTickers} resolvingIds={resolvingArchiveIds} onRetryResolve={handleRetryResolve} onManualExpirationClose={handleManualExpirationClose} onRequestWorthlessConfirmation={setWorthlessConfirmationTrade} onManageAssignment={setAssignmentManagerTrade} onEdit={editContractPosition} onDelete={requestDeleteTrade} optionsNavigationState={optionsNavigationState} onOptionsNavigate={navigateToPortfolioOptions} outcomeFilter={historyOutcomeFilter} onOutcomeFilterChange={setHistoryOutcomeFilter} historyGroupMode={historyGroupMode} onHistoryGroupModeChange={setHistoryGroupMode} collapsedHistoryGroups={collapsedHistoryGroups} onCollapsedHistoryGroupsChange={setCollapsedHistoryGroups} historySortField={historySortField} onHistorySortFieldChange={setHistorySortField} historySortDir={historySortDir} onHistorySortDirChange={setHistorySortDir} historicalMetric={historicalMetric} onHistoricalMetricChange={setHistoricalMetric} historicalWindowMonths={historicalWindowMonths} onHistoricalWindowMonthsChange={setHistoricalWindowMonths} />}</section>}
           </>
         )}
 
@@ -2823,6 +2882,8 @@ export default function PortfolioPage() {
             </div>
 
             {allArchivedTrades.length > 0 && <ArchiveHistorySection
+              metricsMode={historyMetricsMode}
+              onMetricsModeChange={setHistoryMetricsChoice}
               rollingTrades={scopedHistoryTrades}
               trades={scopedArchivedTrades}
               onlyShowEtfs={onlyShowEtfs}
@@ -2943,10 +3004,36 @@ const HISTORY_GROUP_OPTIONS: Array<{ value: HistoryGroupMode; label: string }> =
   { value: 'none', label: 'None' },
 ];
 
-function RealizedHistoryChart({ trades }: { trades: PortfolioTrade[] }) {
+const HISTORY_STRATEGY_LABELS = {
+  realizedPnl: 'Total P&L', realizedIrr: 'Strategy AY', percentCaptured: 'P&L / Premium',
+};
+
+function strategyCoverage(metrics: Pick<StrategyPerformance, 'pnlCount' | 'lotCount' | 'staleAsOf'>) {
+  const notes = [];
+  if (metrics.pnlCount < metrics.lotCount) notes.push(`${metrics.pnlCount}/${metrics.lotCount} lots valued`);
+  if (metrics.staleAsOf) notes.push(`stale as of ${formatHistoryDate(metrics.staleAsOf)}`);
+  return notes.length ? ` · ${notes.join(' · ')}` : '';
+}
+
+function performanceForRow(trade: PortfolioTrade, strategy?: StrategyPerformance) {
+  if (strategy) return strategy;
+  return {
+    pnl: getArchivedRealizedPnl(trade), ay: historyRealizedIrr(trade),
+    pnlOverPremium: historyPercentCaptured(trade), daysHeld: historyDaysHeld(trade),
+  };
+}
+
+function RealizedHistoryChart({ trades, shareMetrics }: { trades: PortfolioTrade[]; shareMetrics: boolean }) {
   const [metric, setMetric] = useState<RealizedHistoryMetric>('realizedPnl');
   const [period, setPeriod] = useState<RealizedPnlPeriod>('month');
-  const buckets = useMemo(() => buildExpirationPeriodRealizedPnl(trades, period), [period, trades]);
+  const buckets = useMemo(() => shareMetrics
+    ? buildAssignedShareStrategyCohorts(trades, period).map(bucket => ({
+      ...bucket, capture: bucket.pnlOverPremium, coverage: strategyCoverage(bucket),
+    }))
+    : buildExpirationPeriodRealizedPnl(trades, period).map(bucket => ({
+      ...bucket, pnl: bucket.realizedPnl, capture: bucket.captured, coverage: '',
+    })), [period, shareMetrics, trades]);
+  const hasBuckets = buckets.length > 0;
   const plotRef = useRef<HTMLDivElement>(null);
   const [plotWidth, setPlotWidth] = useState(0);
   useEffect(() => {
@@ -2958,7 +3045,7 @@ function RealizedHistoryChart({ trades }: { trades: PortfolioTrade[] }) {
     const observer = new ResizeObserver(update);
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [hasBuckets]);
   if (buckets.length === 0) return null;
   const availableWidth = plotWidth || 640;
   const minimumSlotWidth = 62;
@@ -2968,16 +3055,18 @@ function RealizedHistoryChart({ trades }: { trades: PortfolioTrade[] }) {
   const slotWidth = (contentWidth - plotInset * 2) / buckets.length;
   const barWidth = Math.min(58, Math.max(5, slotWidth * 0.62));
   const labelFontSize = 10;
-  const metricValues = buckets.map(bucket => getRealizedHistoryMetricValue(bucket, metric));
+  const metricValues = buckets.map(bucket => metric === 'realizedPnl' ? bucket.pnl : bucket.capture);
   const scale = buildRealizedHistoryChartScale(metricValues);
   const range = scale.max - scale.min || 1;
   const zeroTop = scale.zeroRatio * 100;
-  const metricLabel = metric === 'realizedPnl' ? 'Realized P&L' : 'Blended Capture';
+  const pnlLabel = shareMetrics ? 'Total P&L' : 'Realized P&L';
+  const ratioLabel = shareMetrics ? 'P&L / Premium' : 'Blended Capture';
+  const metricLabel = metric === 'realizedPnl' ? pnlLabel : ratioLabel;
   const periodLabel = period === 'month' ? 'Month' : period === 'quarter' ? 'Quarter' : 'Year';
-  const chartTitle = `${metricLabel} by Expiration ${periodLabel}`;
+  const chartTitle = shareMetrics ? `${metricLabel} by Investment Cohort` : `${metricLabel} by Expiration ${periodLabel}`;
   return (
     <section className="portfolio-realized-pnl-chart mb-2 min-w-0 rounded-lg p-3" style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }}>
-      <div className="portfolio-realized-pnl-chart__header"><h3>{chartTitle}</h3><div className="portfolio-realized-pnl-chart__controls"><label><span>Metric</span><select aria-label="Realized history metric" value={metric} onChange={event => setMetric(event.target.value as RealizedHistoryMetric)}><option value="realizedPnl">Realized P&L</option><option value="blendedCapture">Blended Capture</option></select></label><label><span>Period</span><select aria-label={`${metricLabel} period`} value={period} onChange={event => setPeriod(event.target.value as RealizedPnlPeriod)}><option value="month">Month</option><option value="quarter">Quarter</option><option value="year">Year</option></select></label></div></div>
+      <div className="portfolio-realized-pnl-chart__header"><div><h3>{chartTitle}</h3>{shareMetrics && <p className="portfolio-cohort-note">Options by expiration · Shares by assignment · Values include subsequent sales and marks.</p>}</div><div className="portfolio-realized-pnl-chart__controls"><label><span>Metric</span><select aria-label={shareMetrics ? 'Investment cohort metric' : 'Realized history metric'} value={metric} onChange={event => setMetric(event.target.value as RealizedHistoryMetric)}><option value="realizedPnl">{pnlLabel}</option><option value="blendedCapture">{ratioLabel}</option></select></label><label><span>Period</span><select aria-label={`${metricLabel} period`} value={period} onChange={event => setPeriod(event.target.value as RealizedPnlPeriod)}><option value="month">Month</option><option value="quarter">Quarter</option><option value="year">Year</option></select></label></div></div>
       <div ref={plotRef} className={`portfolio-realized-pnl-chart__plot ${scrolls ? 'is-scrollable' : ''}`} data-bucket-count={buckets.length} data-scroll-mode={scrolls ? 'contained' : 'fit'} data-chart-metric={metric}>
         <div className="portfolio-realized-pnl-chart__canvas" style={{ width: `${contentWidth}px`, gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}>
           <div className="portfolio-realized-pnl-chart__baseline" style={{ top: `${zeroTop}%`, left: `${plotInset}px`, right: `${plotInset}px` }} aria-hidden="true" />
@@ -2993,7 +3082,13 @@ function RealizedHistoryChart({ trades }: { trades: PortfolioTrade[] }) {
               ? `calc(${zeroTop}% - 14px)`
               : positive ? `calc(${top}% - 14px)` : `calc(${top + height}% + 3px)`;
             const valueClass = positive ? 'portfolio-realized-pnl-chart__value--positive' : 'portfolio-realized-pnl-chart__value--negative';
-            return <div key={bucket.periodKey} className="portfolio-realized-pnl-chart__slot" title={`${bucket.label}\nPeriod: ${bucket.startDate} to ${bucket.endDate}\nTrades: ${bucket.tradeCount}\nPremium: ${formatCurrency(bucket.premium, 0)}\nRealized P&L: ${formatCurrency(bucket.realizedPnl, 0)}\nCaptured: ${formatPctValue(bucket.captured)}`}>
+            const description = [
+              bucket.label, bucket.periodKey === 'unknown' ? 'Assignment date unknown' : `${bucket.startDate} to ${bucket.endDate}`,
+              `${bucket.tradeCount} entries`, `Premium ${formatCurrency(bucket.premium)}`,
+              `${pnlLabel} ${formatCurrency(bucket.pnl)}${bucket.coverage}`, `${ratioLabel} ${formatPctValue(bucket.capture)}`,
+            ].join(' · ');
+            return <div key={bucket.periodKey} className="portfolio-realized-pnl-chart__slot" title={description} tabIndex={0} role="img" aria-label={description}>
+              {shareMetrics && value == null && <span className="portfolio-realized-pnl-chart__value" style={{ top: `calc(${zeroTop}% - 14px)` }}>N/A</span>}
               {value != null && value !== 0 && top != null && <div className={`portfolio-realized-pnl-chart__bar ${value > 0 ? 'is-positive' : 'is-negative'}`} style={{ top: `${top}%`, height: `${height}%`, width: `${barWidth}px` }} />}
               {valueLabel && valueLabelTop && <span data-chart-pnl-label data-chart-value-label className={`portfolio-realized-pnl-chart__value ${valueClass}`} style={{ top: valueLabelTop, fontSize: uiTextCssPx(labelFontSize) }}>{valueLabel}</span>}
               <span data-chart-period-label className="portfolio-realized-pnl-chart__month" style={{ fontSize: uiTextCssPx(labelFontSize) }}>{bucket.label}</span>
@@ -3007,6 +3102,7 @@ function RealizedHistoryChart({ trades }: { trades: PortfolioTrade[] }) {
 
 function MobileHistoryTradeRow({
   trade,
+  strategy,
   resolving,
   onRetryResolve,
   onManualExpirationClose,
@@ -3018,6 +3114,7 @@ function MobileHistoryTradeRow({
   onOptionsNavigate,
 }: {
   trade: PortfolioTrade;
+  strategy?: StrategyPerformance;
   resolving: boolean;
   onRetryResolve: (trade: PortfolioTrade) => void;
   onManualExpirationClose: (trade: PortfolioTrade) => void;
@@ -3037,35 +3134,36 @@ function MobileHistoryTradeRow({
   const canCorrectExpirationClose = !multiLot && lifecycleTrade.status === 'expired' && !pending;
   const canConfirmWorthless = !multiLot && isManualWorthlessConfirmationEligible(lifecycleTrade);
   const canManageAssignment = !multiLot && (lifecycleTrade.status === 'assigned' || lifecycleTrade.resolutionType === 'expired_itm' || pending);
-  const shareTotals = summarizeAssignedHoldings(position?.lots ?? [trade]);
+  const hasAssignment = (position?.lots ?? [trade]).some(lot => lot.status === 'assigned');
   const assignmentEconomics = !multiLot ? deriveAssignedLotEconomics(lifecycleTrade, { today: todayIso() }) : null;
-  const realizedPnl = getArchivedRealizedPnl(trade);
-  const percentCaptured = historyPercentCaptured(trade);
-  const realizedIrr = historyRealizedIrr(trade);
+  const performance = performanceForRow(trade, strategy);
   return (
     <article className="portfolio-history-mobile-row" data-expanded={expanded ? 'true' : 'false'}>
       <button type="button" className="portfolio-history-mobile-row__summary" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
         <span className="portfolio-history-mobile-row__identity"><span className="portfolio-history-group-chevron" aria-hidden="true">{expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}</span><strong className="font-mono">{trade.ticker}</strong><span>Exp. {formatHistoryDate(trade.expiration)}</span><span className="font-mono">{formatCurrency(trade.strike)}</span></span>
-        <span className="portfolio-history-mobile-row__primary"><span><small>Realized P&amp;L</small><b className="font-mono" style={{ color: pnlColor(realizedPnl) }}>{formatCurrency(realizedPnl)}</b></span><span><small>{shareTotals.count ? 'Assigned combined' : 'Realized AY'}</small><b className="font-mono" style={{ color: pnlColor(shareTotals.count ? shareTotals.combined : realizedIrr) }}>{shareTotals.count ? formatCurrency(shareTotals.combined) : formatPctValue(realizedIrr)}</b></span></span>
+        <span className="portfolio-history-mobile-row__primary">
+          <span><small>{strategy ? 'Total P&L' : 'Realized P&L'}</small><b className="font-mono" style={{ color: pnlColor(performance.pnl) }}>{formatCurrency(performance.pnl)}</b></span>
+          <span><small>{strategy ? 'Strategy AY' : 'Realized AY'}</small><b className="font-mono" style={{ color: pnlColor(performance.ay) }}>{formatPctValue(performance.ay)}</b></span>
+        </span>{strategy && strategyCoverage(strategy) && <small className="portfolio-performance-note">{strategyCoverage(strategy).slice(3)}</small>}
       </button>
       {expanded && <div className="portfolio-history-mobile-row__details motion-disclosure">
-        <div className="portfolio-history-mobile-row__meta">Entry {position ? formatPositionEntryDate(position) : formatHistoryDate(trade.soldDate)} · {formatDays(historyDaysHeld(trade))} held · {getArchiveOutcomeLabel(trade)}</div>
+        <div className="portfolio-history-mobile-row__meta">Entry {position ? formatPositionEntryDate(position) : formatHistoryDate(trade.soldDate)} · {formatDays(performance.daysHeld)} held · {getArchiveOutcomeLabel(trade)}</div>
         <div className="flex flex-wrap items-center gap-2">
           {canManageAssignment && <button type="button" onClick={() => onManageAssignment(lifecycleTrade)} className="tap-target rounded-md px-2 text-[11px]" style={{ backgroundColor: 'var(--accent-bg)', color: 'var(--accent-light)', border: '1px solid var(--accent-border)' }}>{lifecycleTrade.assignment ? 'Manage shares' : 'Confirm assignment'}</button>}
-          {multiLot && shareTotals.count > 0 && <button type="button" onClick={() => onEdit(trade)} className="tap-target rounded-md px-2 text-[11px]" style={{ backgroundColor: 'var(--accent-bg)', color: 'var(--accent-light)' }}>Manage entries</button>}
+          {multiLot && hasAssignment && <button type="button" onClick={() => onEdit(trade)} className="tap-target rounded-md px-2 text-[11px]" style={{ backgroundColor: 'var(--accent-bg)', color: 'var(--accent-light)' }}>Manage entries</button>}
           <Link to={buildOptionsPath(trade.ticker, trade.expiration)} state={optionsNavigationState ?? PORTFOLIO_DEFAULT_OPTIONS_STATE} onClick={event => onOptionsNavigate?.(event, lifecycleTrade)} className="inline-block text-[11px] font-semibold underline-offset-2 hover:underline" style={{ color: 'var(--accent-light)' }}>Open Options</Link>
         </div>
         <div className="portfolio-history-mobile-row__metrics">
           <Metric label="Sold Price" value={formatHistoricalOptionPrice(trade.soldPrice)} />
           <Metric label="Gross Risk" value={formatCurrency(historyGrossRisk(trade), 0)} />
           <Metric label="Premium" value={formatCurrency(getArchivedPremium(trade))} color="var(--green)" />
-          <Metric label="Captured" value={formatPctValue(percentCaptured)} color={pnlColor(percentCaptured)} />
+          <Metric label={strategy ? "P&L / Premium" : "Captured"} value={formatPctValue(performance.pnlOverPremium)} color={pnlColor(performance.pnlOverPremium)} />
           <Metric label="NY" value={formatPctValue(historyEntryNominalYield(trade))} />
           <Metric label="VIX @ Entry" value={isFiniteNumber(historyEntryVix(trade)) ? historyEntryVix(trade)!.toFixed(2) : DASH} />
           <Metric label="Entry IV" value={formatPercentPoints(historyEntryIv(trade), 1)} />
           <Metric label="Underlying @ Resolution" value={formatCurrency(historyPriceAtExpiration(trade))} detail="Underlying price at expiration for expired lots, or at the historical contract close for manually closed lots." />
           <Metric label="Entry Delta" value={formatDelta(trade.entryDelta)} />
-          {assignmentEconomics && <><Metric label="Shares remaining" value={String(assignmentEconomics.remainingShares)} /><Metric label="Combined P&L" value={formatCurrency(assignmentEconomics.combinedPnl)} color={pnlColor(assignmentEconomics.combinedPnl)} /></>}
+          {assignmentEconomics && <><Metric label="Shares remaining" value={String(assignmentEconomics.derivedRemainingShares)} /><Metric label="Option days held" value={formatDays(historyDaysHeld(lifecycleTrade))} /></>}
         </div>
         {trade.resolutionWarning && <p className="mt-2 text-[10px]" style={{ color: 'var(--yellow)' }}>{trade.resolutionWarning}</p>}
         <div className="portfolio-history-mobile-row__actions">
@@ -3082,6 +3180,8 @@ function MobileHistoryTradeRow({
 }
 
 function ArchiveHistorySection({
+  metricsMode,
+  onMetricsModeChange,
   mobileLayout = false,
   rollingTrades,
   trades,
@@ -3112,6 +3212,8 @@ function ArchiveHistorySection({
   historicalWindowMonths,
   onHistoricalWindowMonthsChange,
 }: {
+  metricsMode: HistoryMetricsMode;
+  onMetricsModeChange: (mode: HistoryMetricsMode) => void;
   mobileLayout?: boolean;
   rollingTrades: PortfolioTrade[];
   trades: PortfolioTrade[];
@@ -3143,14 +3245,41 @@ function ArchiveHistorySection({
   onHistoricalWindowMonthsChange: (windowMonths: RollingWindowMonths) => void;
 }) {
   const visibleTrades = useMemo(() => filterHistoryTrades(trades, outcomeFilter), [outcomeFilter, trades]);
-  const [metricsMode, setMetricsMode] = useState<'shares' | 'options'>('shares');
+  const shareMetrics = metricsMode === 'shares';
   const shares = useMemo(() => summarizeAssignedHoldings(visibleTrades), [visibleTrades]);
-  const shareMetrics = shares.count > 0 && metricsMode === 'shares';
+
   const visiblePositions = useMemo(() => buildHistoricalContractPositions(visibleTrades), [visibleTrades]);
   const visibleSummary = useMemo(() => buildArchiveSummary(visibleTrades), [visibleTrades]);
-  const visibleGroups = useMemo(() => buildHistoryGroups(visiblePositions, groupMode), [groupMode, visiblePositions]);
-  const sortedHistoryGroups = useMemo(() => sortHistoryGroups(visibleGroups, historySortField, historySortDir), [historySortDir, historySortField, visibleGroups]);
+  const visibleGroups = useMemo<Array<HistoryGroup & { strategy?: ReturnType<typeof buildAssignedShareStrategyAggregates> }>>(() => shareMetrics
+    ? buildAssignedShareStrategyGroups(visibleTrades, groupMode)
+    : buildHistoryGroups(visiblePositions, groupMode).map(group => ({ ...group, strategy: undefined })),
+  [shareMetrics, visibleTrades, visiblePositions, groupMode]);
+  const strategyRows = useMemo(() => {
+    const result = new Map<PortfolioTrade, StrategyPerformance>();
+    if (shareMetrics) for (const group of visibleGroups) {
+      for (const row of group.trades) result.set(row, deriveAssignedShareStrategyRow(row));
+    }
+    return result;
+  }, [shareMetrics, visibleGroups]);
+  const sortedHistoryGroups = useMemo(() => sortHistoryGroups(visibleGroups, historySortField, historySortDir, (row, field) => {
+    const strategy = strategyRows.get(row);
+    if (strategy) {
+      if (field === 'realizedPnl') return strategy.pnl;
+      if (field === 'realizedIrr') return strategy.ay;
+      if (field === 'percentCaptured') return strategy.pnlOverPremium;
+      if (field === 'daysHeld') return strategy.daysHeld;
+    }
+    return getHistorySortValue(row, field);
+  }), [historySortDir, historySortField, visibleGroups, strategyRows]);
   const visibleGrandTotals = useMemo(() => buildHistoryGroupAggregates(visibleTrades), [visibleTrades]);
+  const strategyTotals = useMemo(() => shareMetrics ? buildAssignedShareStrategyAggregates(visibleTrades) : null, [shareMetrics, visibleTrades]);
+  const pnlLabel = shareMetrics ? 'Total P&L' : 'Realized P&L';
+  const ayLabel = shareMetrics ? 'Strategy AY' : 'Realized AY';
+  const ratioLabel = shareMetrics ? 'P&L / Premium' : '% Captured';
+  const strategyAyDetail = 'Each sale and remaining marked balance earns a simple annualized return from put entry to its sale or valuation date, weighted by its share of original gross risk.';
+  const ratioDetail = shareMetrics ? 'Combined strategy P&L divided by the original net premium of the same entries.' : 'Premium-weighted average of individual position capture values.';
+  const sortLabel = (option: typeof HISTORY_SORT_OPTIONS[number]) => shareMetrics && option.value in HISTORY_STRATEGY_LABELS
+    ? HISTORY_STRATEGY_LABELS[option.value as keyof typeof HISTORY_STRATEGY_LABELS] : option.label;
   const historyGroupLabel = (group: ReturnType<typeof buildHistoryGroups>[number]) => groupMode === 'expiration' ? formatHistoryDate(group.label) : group.label;
   const historyGroupKey = (group: ReturnType<typeof buildHistoryGroups>[number]) => `${groupMode}:${group.key}`;
   const assignmentFilters: HistoryOutcome[] = ['assigned', 'holding', 'sold', 'partially_sold', 'unconfirmed'];
@@ -3226,19 +3355,25 @@ function ArchiveHistorySection({
             <label htmlFor="mobile-history-sort" className="px-1 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-dim)' }}>Sort</label>
             <select id="mobile-history-sort" value={historySortField ?? ''} onChange={event => { const value = event.target.value as HistorySortField | ''; if (value) selectHistorySortField(value); else { onHistorySortFieldChange(null); onHistorySortDirChange('asc'); } }} className="mobile-control-field min-w-0 text-base">
               <option value="">Default order</option>
-              {HISTORY_MOBILE_SORT_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+              {(shareMetrics ? HISTORY_SORT_OPTIONS : HISTORY_MOBILE_SORT_OPTIONS).map(option => <option key={option.value} value={option.value}>{sortLabel(option)}</option>)}
             </select>
             <button type="button" onClick={() => onHistorySortDirChange(current => current === 'asc' ? 'desc' : 'asc')} disabled={!historySortField} className="pressable mobile-control-button min-w-11 px-3 disabled:opacity-40" aria-label={historySortField ? `Sort ${historySortDir === 'asc' ? 'ascending; activate for descending' : 'descending; activate for ascending'}` : 'Choose a History sort field first'} title={historySortField ? (historySortDir === 'asc' ? 'Ascending' : 'Descending') : 'Choose a sort field first'}>{historySortDir === 'asc' ? '↑' : '↓'}</button>
           </div>}
-          {shares.count > 0 && <select className="rounded-md border px-2 py-1 text-xs" aria-label="History summary metrics" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }} value={metricsMode} onChange={event => setMetricsMode(event.target.value as 'shares' | 'options')}><option value="shares">Assigned share metrics</option><option value="options">Option entry metrics</option></select>}
+          <select className="rounded-md border px-2 py-1 text-xs" aria-label="History performance mode" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }} value={metricsMode} onChange={event => onMetricsModeChange(event.target.value as HistoryMetricsMode)}><option value="shares">Assigned share metrics</option><option value="options">Option entry metrics</option></select>
           {assignmentFilters.includes(outcomeFilter) && <select aria-label="Assigned ownership state" className="rounded-md border px-2 py-1 text-xs" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }} value={outcomeFilter} onChange={event => onOutcomeFilterChange(event.target.value as HistoryOutcome)}><option value="assigned">All assignments</option><option value="unconfirmed">Unconfirmed ownership</option><option value="holding">Holding</option><option value="partially_sold">Partially sold</option><option value="sold">Sold</option></select>}
           {groupMode !== 'none' && visibleGroups.length > 0 && <button type="button" onClick={toggleAllHistoryGroups} className="min-h-11 shrink-0 rounded-lg px-2 py-1.5 text-[11px] whitespace-nowrap sm:min-h-8" style={{ backgroundColor: 'var(--surface)', color: 'var(--text-muted)', border: '1px solid var(--border)' }}>{allHistoryGroupsCollapsed ? 'Expand All' : 'Collapse All'}</button>}
         </div>
       </div>
       <div className="portfolio-history-summary-grid grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-1.5 mb-2">
+        {strategyTotals ? <>
+          <SummaryCard label={`Total P&L${strategyCoverage(strategyTotals)}`} value={formatCurrency(strategyTotals.pnl)} color={pnlColor(strategyTotals.pnl)} />
+          <SummaryCard label={strategyTotals.ayCount < strategyTotals.lotCount ? `Strategy AY · ${strategyTotals.ayCount}/${strategyTotals.lotCount}` : ayLabel} value={formatPctValue(strategyTotals.ay)} color={pnlColor(strategyTotals.ay)} detail={strategyAyDetail} />
+          <SummaryCard label={ratioLabel} value={formatPctValue(strategyTotals.pnlOverPremium)} color={pnlColor(strategyTotals.pnlOverPremium)} detail={ratioDetail} />
+        </> : <>
         <SummaryCard label={visibleSummary.resolvedTrades < visibleTrades.length ? `Known realized P&L (${visibleSummary.resolvedTrades}/${visibleTrades.length})` : "Realized P&L"} value={formatCurrency(visibleSummary.realizedPnl)} color={pnlColor(visibleSummary.realizedPnl)} />
         <SummaryCard label="Total Realized AY" value={formatPctValue(visibleSummary.totalRealizedIrr)} color={pnlColor(visibleSummary.totalRealizedIrr)} detail="Realized sales use their allocated original gross risk and calendar days from put entry to sale. Eligible returns are weighted by the gross risk they represent." />
         <SummaryCard label="Blended Capture" value={formatPctValue(visibleSummary.blendedCapture)} color={pnlColor(visibleSummary.blendedCapture)} />
+        </>}
         <SummaryCard label="Total Historical Notional" value={formatCurrency(visibleSummary.totalHistoricalNotional, 0)} detail="Cumulative canonical Gross Risk across the currently visible closed and historical positions." />
         {shareMetrics ? <>
           <SummaryCard label="Remaining share basis" value={formatCurrency(shares.basis)} detail={`Economic basis of remaining assigned shares. ${shares.unknown} unreconciled lots.`} />
@@ -3255,7 +3390,7 @@ function ArchiveHistorySection({
       <div className="portfolio-history-outcome-bar mb-2 flex h-2 overflow-hidden rounded-full" style={{ backgroundColor: 'var(--surface-alt)' }} title={`Expired Worthless ${visibleSummary.counts.expired_worthless} · Closed ${visibleSummary.counts.closed} · Expired ITM ${visibleSummary.counts.expired_itm} · Assigned ${visibleSummary.counts.assigned}`}>
         {(['expired_worthless', 'closed', 'expired_itm', 'assigned'] as const).map((outcome, index) => <div key={outcome} style={{ width: `${visibleSummary.percentages[outcome] * 100}%`, backgroundColor: ['var(--green)', 'var(--accent)', 'var(--red)', 'var(--orange)'][index] }} />)}
       </div>
-      <RealizedHistoryChart trades={visibleTrades} />
+      <RealizedHistoryChart trades={visibleTrades} shareMetrics={shareMetrics} />
       <div className={`${mobileHistoryClass} space-y-2`}>
         {sortedHistoryGroups.map(group => {
           const collapsed = isHistoryGroupCollapsed(group);
@@ -3263,64 +3398,24 @@ function ArchiveHistorySection({
           return <Fragment key={`mobile-history-group-${group.key}`}>
            {groupMode !== 'none' && (
               <button type="button" className="portfolio-history-mobile-group-header" aria-expanded={!collapsed} onClick={() => toggleHistoryGroup(group)}>
-                <span className="portfolio-history-mobile-group-header__identity"><span className="portfolio-history-group-chevron" aria-hidden="true">{collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}</span><span className="min-w-0"><strong>{label}</strong><small>{group.tradeCount} positions</small></span></span>
+                <span className="portfolio-history-mobile-group-header__identity"><span className="portfolio-history-group-chevron" aria-hidden="true">{collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}</span><span className="min-w-0"><strong>{label}</strong><small>{group.tradeCount} positions{group.strategy && strategyCoverage(group.strategy)}</small></span></span>
                 <span className="portfolio-history-mobile-group-header__totals">
-                  <span className="portfolio-history-mobile-group-header__primary"><span><small>Premium</small><strong>{formatCurrency(group.premium, 0)}</strong></span><span className="portfolio-history-mobile-group-header__pnl"><small>Realized P&amp;L</small><strong style={{ color: pnlColor(group.realizedPnl) }}>{formatCurrency(group.realizedPnl)}</strong></span></span>
-                  <span className="portfolio-history-mobile-group-header__secondary" title="Days, Entry NY, Entry AY, VIX, IV, Realized AY, capture, and Entry Delta use the canonical group weighted values."><span>Risk {formatCurrency(group.grossRisk, 0)}</span><span>Days {formatAverageDays(group.weightedAverageDaysHeld)} · NY {formatPctValue(group.weightedAverageNy)} · AY {formatPctValue(group.weightedAverageAy)}</span><span>VIX {isFiniteNumber(group.weightedAverageEntryVix) ? group.weightedAverageEntryVix.toFixed(1) : DASH} · IV {formatPercentPoints(group.weightedAverageEntryIv, 1)} · Realized AY {formatPctValue(group.weightedAverageRealizedIrr)} · {formatPctValue(group.weightedAveragePercentCaptured)} cap · Δ {formatDelta(group.weightedAverageEntryDelta)}</span></span>
+                  <span className="portfolio-history-mobile-group-header__primary"><span><small>Premium</small><strong>{formatCurrency(group.premium, 0)}</strong></span><span className="portfolio-history-mobile-group-header__pnl"><small>{pnlLabel}</small><strong style={{ color: pnlColor(group.strategy ? group.strategy.pnl : group.realizedPnl) }}>{formatCurrency(group.strategy ? group.strategy.pnl : group.realizedPnl)}</strong></span></span>
+                  <span className="portfolio-history-mobile-group-header__secondary" title="Weighted metrics across entries in this group."><span>Risk {formatCurrency(group.grossRisk, 0)}</span><span>Days {formatAverageDays(group.strategy ? group.strategy.daysHeld : group.weightedAverageDaysHeld)} · NY {formatPctValue(group.weightedAverageNy)} · AY {formatPctValue(group.weightedAverageAy)}</span><span>VIX {isFiniteNumber(group.weightedAverageEntryVix) ? group.weightedAverageEntryVix.toFixed(1) : DASH} · IV {formatPercentPoints(group.weightedAverageEntryIv, 1)} · {ayLabel} {formatPctValue(group.strategy ? group.strategy.ay : group.weightedAverageRealizedIrr)} · {formatPctValue(group.strategy ? group.strategy.pnlOverPremium : group.weightedAveragePercentCaptured)} {shareMetrics ? 'P&L / premium' : 'cap'} · Δ {formatDelta(group.weightedAverageEntryDelta)}</span></span>
                 </span>
               </button>
             )}
-          {(groupMode === 'none' || !collapsed) && group.trades.map(trade => {
-          return (
-            <>
-            <MobileHistoryTradeRow key={`history-${trade.id}`} trade={trade} resolving={resolvingIds.has(isPortfolioContractPosition(trade) ? trade.lots[0].id : trade.id)} onRetryResolve={onRetryResolve} onManualExpirationClose={onManualExpirationClose} onRequestWorthlessConfirmation={onRequestWorthlessConfirmation} onManageAssignment={onManageAssignment} onEdit={onEdit} onDelete={onDelete} optionsNavigationState={optionsNavigationState} onOptionsNavigate={onOptionsNavigate} />
-            {/*
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <div className="font-mono text-base font-bold"><Link to={buildOptionsPath(trade.ticker, trade.expiration)} state={optionsNavigationState} className="underline-offset-2 hover:underline" style={{ color: 'var(--accent-light)' }}>{trade.ticker}</Link> {formatCurrency(trade.strike)} Put</div>
-                  <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Exp. {formatHistoryDate(trade.expiration)} · Entry {formatHistoryDate(trade.soldDate)} · {formatDays(historyDaysHeld(trade))} held</div>
-                </div>
-                <span className="rounded px-1.5 py-1 text-[10px] font-semibold" style={{ color: getArchiveOutcomeColor(trade), backgroundColor: 'var(--surface-alt)', border: '1px solid var(--border)' }}>{getArchiveOutcomeLabel(trade)}</span>
-              </div>
-              <div className="mt-2 grid grid-cols-2 gap-2">
-                <Metric label="Sold Price" value={formatHistoricalOptionPrice(trade.soldPrice)} />
-                <Metric label="Gross Risk" value={formatCurrency(historyGrossRisk(trade), 0)} />
-                <Metric label="Premium" value={formatCurrency(getArchivedPremium(trade))} color="var(--green)" />
-                <Metric label="Realized P&L" value={formatCurrency(realizedPnl)} color={pnlColor(realizedPnl)} />
-                <Metric label="Captured" value={formatPctValue(percentCaptured)} color={pnlColor(percentCaptured)} />
-                <Metric label="Realized AY" value={formatPctValue(realizedIrr)} color={pnlColor(realizedIrr)} />
-                <Metric label="NY" value={formatPctValue(historyEntryNominalYield(trade))} detail="Entry Nominal Yield: net sold price ÷ strike, equivalent to Premium ÷ Gross Risk." />
-                <Metric label="VIX @ Entry" value={isFiniteNumber(historyEntryVix(trade)) ? historyEntryVix(trade)!.toFixed(2) : DASH} detail="Stored VIX close captured at the trade entry date." />
-                <Metric label="Entry IV" value={formatPercentPoints(historyEntryIv(trade), 1)} detail="Stored contract implied volatility observed at entry." />
-                <Metric label="Underlying @ Resolution" value={formatCurrency(historyPriceAtExpiration(trade))} detail="Underlying price at expiration for expired lots, or at the historical contract close for manually closed lots." />
-                <Metric label="Entry Delta" value={formatDelta(trade.entryDelta)} />
-              </div>
-              {trade.resolutionWarning && <p className="mt-2 text-[11px]" style={{ color: 'var(--yellow)' }}>{trade.resolutionWarning}</p>}
-              <div className="mt-2 border-t pt-2" style={{ borderColor: 'var(--border)' }}>
-                {pending && <div className="grid grid-cols-2 gap-2">
-                  <button type="button" onClick={() => onRetryResolve(trade)} disabled={resolving} className="tap-target rounded-lg px-3 text-xs disabled:opacity-50" style={{ backgroundColor: 'var(--surface-alt)', color: 'var(--text)', border: '1px solid var(--border)' }}>{resolving ? 'Resolving...' : 'Retry Resolve'}</button>
-                  {canConfirmWorthless && <button type="button" onClick={() => onRequestWorthlessConfirmation(trade)} className="tap-target rounded-lg px-3 text-xs" style={{ backgroundColor: 'var(--surface-alt)', color: 'var(--text)', border: '1px solid var(--border)' }}>Confirm Worthless</button>}
-                  {canEnterExpirationPrice && <button type="button" onClick={() => onManualExpirationClose(trade)} className="tap-target rounded-lg px-3 text-xs" title="Enter the underlying price at expiration" style={{ backgroundColor: 'var(--surface-alt)', color: 'var(--text)', border: '1px solid var(--border)' }}>Enter Exp. Price</button>}
-                </div>}
-                <div className={`${pending ? 'mt-2' : ''} flex items-center justify-end gap-2`}>
-                  {canCorrectExpirationClose && <button type="button" onClick={() => onManualExpirationClose(trade)} className="tap-target flex items-center justify-center rounded-lg px-3" aria-label={`Correct Price @ Exp. for ${trade.ticker}`} title="Correct Price @ Exp." style={{ color: 'var(--text-muted)', backgroundColor: 'var(--surface-alt)' }}><Wrench className="h-4 w-4" /></button>}
-                  <button type="button" onClick={() => onEdit(trade)} className="tap-target flex items-center justify-center rounded-lg px-3" aria-label={`Edit ${trade.ticker} trade`} style={{ color: 'var(--text-muted)', backgroundColor: 'var(--surface-alt)' }}><Edit2 className="h-4 w-4" /></button>
-                  <button type="button" onClick={() => onDelete(trade.id)} className="tap-target flex items-center justify-center rounded-lg px-3" aria-label={`Delete ${trade.ticker} trade`} style={{ color: 'var(--red)', backgroundColor: 'rgba(239,68,68,0.1)' }}><Trash2 className="h-4 w-4" /></button>
-                </div>
-              </div>
-            </article>
-            */}
-            </>
-          );
-          })}
+          {(groupMode === 'none' || !collapsed) && group.trades.map(trade => (
+            <MobileHistoryTradeRow key={`history-${trade.id}`} trade={trade} strategy={strategyRows.get(trade)} resolving={resolvingIds.has(isPortfolioContractPosition(trade) ? trade.lots[0].id : trade.id)} onRetryResolve={onRetryResolve} onManualExpirationClose={onManualExpirationClose} onRequestWorthlessConfirmation={onRequestWorthlessConfirmation} onManageAssignment={onManageAssignment} onEdit={onEdit} onDelete={onDelete} optionsNavigationState={optionsNavigationState} onOptionsNavigate={onOptionsNavigate} />
+          ))}
           </Fragment>;
         })}
         <div className="portfolio-history-mobile-grand-total" aria-label="History totals">
-          <div><strong>Totals</strong><small>{visiblePositions.length} positions · {visibleGrandTotals.tradeCount} entries · {visibleGrandTotals.contractCount} contracts</small></div>
+          <div><strong>Totals</strong><small>{visiblePositions.length} positions · {visibleGrandTotals.tradeCount} entries · {visibleGrandTotals.contractCount} contracts{strategyTotals && strategyCoverage(strategyTotals)}</small></div>
           <div><small>Gross Risk</small><strong>{formatCurrency(visibleGrandTotals.grossRisk, 0)}</strong></div>
           <div><small>Premium</small><strong>{formatCurrency(visibleGrandTotals.premium, 0)}</strong></div>
-          <div><small>Realized P&amp;L</small><strong style={{ color: pnlColor(visibleGrandTotals.realizedPnl) }}>{formatCurrency(visibleGrandTotals.realizedPnl)}</strong></div>
-          <div className="portfolio-history-mobile-grand-total__secondary" title="Canonical weighted averages across the currently visible trades."><span>AY {formatPctValue(visibleGrandTotals.weightedAverageAy)}</span><span>NY {formatPctValue(visibleGrandTotals.weightedAverageNy)}</span><span>Realized AY {formatPctValue(visibleGrandTotals.weightedAverageRealizedIrr)}</span><span>Δ {formatDelta(visibleGrandTotals.weightedAverageEntryDelta)}</span><span>IV {formatPercentPoints(visibleGrandTotals.weightedAverageEntryIv, 1)}</span></div>
+          <div><small>{pnlLabel}</small><strong style={{ color: pnlColor(strategyTotals ? strategyTotals.pnl : visibleGrandTotals.realizedPnl) }}>{formatCurrency(strategyTotals ? strategyTotals.pnl : visibleGrandTotals.realizedPnl)}</strong></div>
+          <div className="portfolio-history-mobile-grand-total__secondary" title="Canonical weighted averages across the currently visible trades."><span>AY {formatPctValue(visibleGrandTotals.weightedAverageAy)}</span><span>NY {formatPctValue(visibleGrandTotals.weightedAverageNy)}</span><span>{ayLabel} {formatPctValue(strategyTotals ? strategyTotals.ay : visibleGrandTotals.weightedAverageRealizedIrr)}</span><span>Δ {formatDelta(visibleGrandTotals.weightedAverageEntryDelta)}</span><span>IV {formatPercentPoints(visibleGrandTotals.weightedAverageEntryIv, 1)}</span>{strategyTotals && <><span>Days {formatAverageDays(strategyTotals.daysHeld)}</span><span>{ratioLabel} {formatPctValue(strategyTotals.pnlOverPremium)}</span></>}</div>
         </div>
       </div>
       <div className={`${desktopHistoryClass} rounded-lg overflow-hidden`} style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }}>
@@ -3328,7 +3423,7 @@ function ArchiveHistorySection({
           <table className="portfolio-history-table financial-table min-w-max w-full text-[12px] leading-none">
             <thead>
               <tr style={{ backgroundColor: 'var(--surface-alt)', borderBottom: '1px solid var(--border)' }}>
-                {HISTORY_SORT_OPTIONS.map(option => historySortButton(option.value, option.label, option.value === 'ticker' || option.value === 'outcome' ? 'text-left' : 'text-right', option.label === 'NY' ? 'Entry Nominal Yield: net sold price ÷ strike, equivalent to Premium ÷ Gross Risk.' : option.label === 'VIX @ Entry' ? 'Stored VIX close captured at the trade entry date.' : option.label === 'Realized AY' ? 'Realized P&L ÷ Gross Risk × 365 ÷ actual days held. Simple annualization.' : undefined))}
+                {HISTORY_SORT_OPTIONS.map(option => historySortButton(option.value, sortLabel(option), option.value === 'ticker' || option.value === 'outcome' ? 'text-left' : 'text-right', option.label === 'NY' ? 'Entry Nominal Yield: net sold price ÷ strike, equivalent to Premium ÷ Gross Risk.' : option.label === 'VIX @ Entry' ? 'Stored VIX close captured at the trade entry date.' : option.label === 'Realized AY' ? shareMetrics ? strategyAyDetail : 'Realized P&L ÷ Gross Risk × 365 ÷ actual days held. Simple annualization.' : undefined))}
                 <th scope="col" className="px-2 py-2 text-[11px] font-medium text-left whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>Actions</th>
               </tr>
             </thead>
@@ -3342,19 +3437,19 @@ function ArchiveHistorySection({
                       <td className="px-2 py-1.5 text-left font-semibold whitespace-nowrap">
                         <button type="button" className="portfolio-history-group-toggle" aria-expanded={!collapsed} onClick={() => toggleHistoryGroup(group)}>
                           {collapsed ? <ChevronRight className="h-4 w-4" aria-hidden="true" /> : <ChevronDown className="h-4 w-4" aria-hidden="true" />}
-                          <span>{label}</span><small>{group.tradeCount} positions</small>
+                          <span>{label}</span><small>{group.tradeCount} positions{group.strategy && strategyCoverage(group.strategy)}</small>
                         </button>
                       </td>
                       <td /><td /><td className="px-2 py-2 text-right font-mono tabular-nums"><HistoryAggregateValue value={String(group.contractCount)} /></td>
                       <td className="px-2 py-2 text-right font-mono tabular-nums"><HistoryAggregateValue value={formatCurrency(group.grossRisk, 0)} /></td>
-                      <td /><td className="px-2 py-2 text-right font-mono tabular-nums" title="Wtd. Avg. Days Held: Gross-Risk-weighted average of known holding periods."><HistoryAggregateValue value={formatAverageDays(group.weightedAverageDaysHeld)} /></td>
+                      <td /><td className="px-2 py-2 text-right font-mono tabular-nums" title="Wtd. Avg. Days Held: Gross-Risk-weighted average of known holding periods."><HistoryAggregateValue value={formatAverageDays(group.strategy ? group.strategy.daysHeld : group.weightedAverageDaysHeld)} /></td>
                       <td /><td className="px-2 py-2 text-right font-mono tabular-nums" title="Wtd. Avg. NY: canonical Entry NY weighted by Gross Risk; reconciles to group Premium ÷ group Gross Risk."><HistoryAggregateValue value={formatPctValue(group.weightedAverageNy)} /></td>
                       <td className="px-2 py-2 text-right font-mono tabular-nums" title="Wtd. Avg. VIX @ Entry: Gross-Risk-weighted average of known stored entry VIX values."><HistoryAggregateValue value={isFiniteNumber(group.weightedAverageEntryVix) ? group.weightedAverageEntryVix.toFixed(1) : DASH} /></td>
                       <td className="px-2 py-2 text-right font-mono tabular-nums" title={`Wtd. Avg. Entry IV: Gross-Risk-weighted average of known stored contract Entry IV values. Coverage: ${formatHistoryCoverage(group.entryIvCoverage)}.`}><HistoryAggregateValue value={formatPercentPoints(group.weightedAverageEntryIv, 1)} /></td>
                       <td /><td className="px-2 py-2 text-right font-mono tabular-nums"><HistoryAggregateValue value={formatCurrency(group.premium, 0)} /></td>
-                      <td className="px-2 py-2 text-right font-mono tabular-nums portfolio-history-group-subtotal__pnl" style={{ color: pnlColor(group.realizedPnl) }}><HistoryAggregateValue value={formatCurrency(group.realizedPnl)} /></td>
-                      <td className="px-2 py-2 text-right font-mono tabular-nums" title="Wtd. Avg. Realized AY: Gross-Risk-weighted average of individual position Realized AY values."><HistoryAggregateValue value={formatPctValue(group.weightedAverageRealizedIrr)} /></td>
-                      <td className="px-2 py-2 text-right font-mono tabular-nums" title="Wtd. Avg. % Captured: Premium-weighted average of individual position capture values."><HistoryAggregateValue value={formatPctValue(group.weightedAveragePercentCaptured)} /></td>
+                      <td className="px-2 py-2 text-right font-mono tabular-nums portfolio-history-group-subtotal__pnl" style={{ color: pnlColor(group.strategy ? group.strategy.pnl : group.realizedPnl) }}><HistoryAggregateValue value={formatCurrency(group.strategy ? group.strategy.pnl : group.realizedPnl)} /></td>
+                      <td className="px-2 py-2 text-right font-mono tabular-nums" title={shareMetrics ? strategyAyDetail : "Gross-risk-weighted average of individual realized AY values."}><HistoryAggregateValue value={formatPctValue(group.strategy ? group.strategy.ay : group.weightedAverageRealizedIrr)} /></td>
+                      <td className="px-2 py-2 text-right font-mono tabular-nums" title={ratioDetail}><HistoryAggregateValue value={formatPctValue(group.strategy ? group.strategy.pnlOverPremium : group.weightedAveragePercentCaptured)} /></td>
                       <td className="px-2 py-2 text-right font-mono tabular-nums" title="Wtd. Avg. Entry Delta: Gross-Risk-weighted average of known historical Entry Delta values."><HistoryAggregateValue value={formatDelta(group.weightedAverageEntryDelta)} /></td>
                       <td /><td />
                   </tr>
@@ -3368,30 +3463,28 @@ function ArchiveHistorySection({
                 const canCorrectExpirationClose = !multiLot && lifecycleTrade.status === 'expired' && !pending;
                 const canConfirmWorthless = !multiLot && isManualWorthlessConfirmationEligible(lifecycleTrade);
                 const canManageAssignment = !multiLot && (lifecycleTrade.status === 'assigned' || lifecycleTrade.resolutionType === 'expired_itm' || pending);
-                const shareTotals = summarizeAssignedHoldings(position?.lots ?? [trade]);
+                const hasAssignment = (position?.lots ?? [trade]).some(lot => lot.status === 'assigned');
                 const resolving = resolvingIds.has(lifecycleTrade.id);
-                const realizedPnl = getArchivedRealizedPnl(trade);
-                const percentCaptured = historyPercentCaptured(trade);
-                const realizedIrr = historyRealizedIrr(trade);
+                const strategy = strategyRows.get(trade);
+                const { pnl: realizedPnl, ay: realizedIrr, pnlOverPremium: percentCaptured, daysHeld } = performanceForRow(trade, strategy);
                 return (
-                  <tr key={trade.id} title={`${trade.ticker} ${formatCurrency(trade.strike)} Put\nEntry: ${position ? formatPositionEntryDate(position) : formatHistoryDate(trade.soldDate)}\nResolved: ${position ? formatPositionResolvedDate(position) : formatHistoryDate(trade.closeDate ?? trade.resolvedDate ?? trade.expiration)}\nDays held: ${formatDays(historyDaysHeld(trade))}\nSold: ${formatHistoricalOptionPrice(trade.soldPrice)}\nUnderlying @ Resolution: ${formatCurrency(historyPriceAtExpiration(trade))}\nPremium: ${formatCurrency(getArchivedPremium(trade))}\nRealized P&L: ${formatCurrency(realizedPnl)}\nRealized AY: ${formatPctValue(realizedIrr)}\nCaptured: ${formatPctValue(percentCaptured)}\nNY: ${formatPctValue(historyEntryNominalYield(trade))}\nVIX @ Entry: ${isFiniteNumber(historyEntryVix(trade)) ? historyEntryVix(trade)!.toFixed(2) : DASH}\nEntry IV: ${formatPercentPoints(historyEntryIv(trade), 1)}\nOutcome: ${getArchiveOutcomeLabel(trade)}`} style={{ borderBottom: '1px solid var(--border)', backgroundColor: index % 2 ? 'var(--row-alt)' : 'transparent' }}>
+                  <tr key={trade.id} title={`${trade.ticker} ${formatCurrency(trade.strike)} Put\nEntry: ${position ? formatPositionEntryDate(position) : formatHistoryDate(trade.soldDate)}\nResolved: ${position ? formatPositionResolvedDate(position) : formatHistoryDate(trade.closeDate ?? trade.resolvedDate ?? trade.expiration)}\nDays held: ${formatDays(daysHeld)}\nSold: ${formatHistoricalOptionPrice(trade.soldPrice)}\nUnderlying @ Resolution: ${formatCurrency(historyPriceAtExpiration(trade))}\nPremium: ${formatCurrency(getArchivedPremium(trade))}\n${pnlLabel}: ${formatCurrency(realizedPnl)}\n${ayLabel}: ${formatPctValue(realizedIrr)}\n${ratioLabel}: ${formatPctValue(percentCaptured)}\nNY: ${formatPctValue(historyEntryNominalYield(trade))}\nVIX @ Entry: ${isFiniteNumber(historyEntryVix(trade)) ? historyEntryVix(trade)!.toFixed(2) : DASH}\nEntry IV: ${formatPercentPoints(historyEntryIv(trade), 1)}\nOutcome: ${getArchiveOutcomeLabel(trade)}`} style={{ borderBottom: '1px solid var(--border)', backgroundColor: index % 2 ? 'var(--row-alt)' : 'transparent' }}>
                     <td className="px-2 py-1 text-left whitespace-nowrap">
                       <Link to={buildOptionsPath(trade.ticker, trade.expiration)} state={optionsNavigationState ?? PORTFOLIO_DEFAULT_OPTIONS_STATE} onClick={event => onOptionsNavigate?.(event, lifecycleTrade)} className="font-mono font-bold underline-offset-2 hover:underline" style={{ color: 'var(--accent-light)' }}>{trade.ticker}</Link>
-                      {shareTotals.count > 0 && <button type="button" onClick={() => multiLot ? onEdit(trade) : onManageAssignment(lifecycleTrade)} className="mt-0.5 block min-h-7 rounded px-1 text-left text-[10px] font-semibold" style={{ backgroundColor: 'var(--accent-bg)', color: 'var(--accent-light)' }}>{multiLot ? 'Manage entries' : lifecycleTrade.assignment ? 'Manage shares' : 'Confirm assignment'}</button>}
                     </td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums whitespace-nowrap">{formatHistoryDate(trade.expiration)}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums whitespace-nowrap">{formatCurrency(trade.strike)}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums">{trade.contracts}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums whitespace-nowrap">{formatCurrency(historyGrossRisk(trade), 0)}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums whitespace-nowrap">{position ? formatPositionEntryDate(position) : formatHistoryDate(trade.soldDate)}</td>
-                    <td className="px-2 py-1 text-right font-mono tabular-nums">{formatDays(historyDaysHeld(trade))}</td>
+                    <td className="px-2 py-1 text-right font-mono tabular-nums">{formatDays(daysHeld)}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums">{formatHistoricalOptionPrice(trade.soldPrice)}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums">{formatPctValue(historyEntryNominalYield(trade))}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums">{isFiniteNumber(historyEntryVix(trade)) ? historyEntryVix(trade)!.toFixed(2) : DASH}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums">{formatPercentPoints(historyEntryIv(trade), 1)}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums" title="Underlying price at expiration for expired lots, or at the historical contract close for manually closed lots.">{formatCurrency(historyPriceAtExpiration(trade))}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums">{formatCurrency(getArchivedPremium(trade))}</td>
-                    <td className="px-2 py-1 text-right font-mono tabular-nums" style={{ color: pnlColor(realizedPnl) }}>{formatCurrency(realizedPnl)}</td>
+                    <td className="px-2 py-1 text-right font-mono tabular-nums" style={{ color: pnlColor(realizedPnl) }}>{formatCurrency(realizedPnl)}{strategy && <small className="portfolio-performance-note">{strategyCoverage(strategy)}</small>}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums" style={{ color: pnlColor(realizedIrr) }}>{formatPctValue(realizedIrr)}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums" style={{ color: pnlColor(percentCaptured) }}>{formatPctValue(percentCaptured)}</td>
                     <td className="px-2 py-1 text-right font-mono tabular-nums">{formatDelta(trade.entryDelta)}</td>
@@ -3399,7 +3492,6 @@ function ArchiveHistorySection({
                       <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none" title={trade.resolutionWarning ?? getArchiveOutcomeLabel(trade)} style={{ color: getArchiveOutcomeColor(trade), backgroundColor: 'var(--surface-alt)', border: '1px solid var(--border)' }}>
                         {getArchiveOutcomeLabel(trade)}
                       </span>
-                      {shareTotals.count > 0 && <span className="ml-1.5 text-[10px] font-mono" style={{ color: pnlColor(shareTotals.combined) }}>Assigned combined {formatCurrency(shareTotals.combined)}</span>}
                       {trade.resolutionWarning && <span className="ml-1 inline-block max-w-[260px] truncate align-middle text-[10px]" style={{ color: 'var(--text-dim)' }}>{trade.resolutionWarning}</span>}
                     </td>
                     <td className="px-2 py-1 whitespace-nowrap">
@@ -3412,7 +3504,12 @@ function ArchiveHistorySection({
                         {canConfirmWorthless && (
                           <button type="button" onClick={() => onRequestWorthlessConfirmation(lifecycleTrade)} className="h-7 rounded px-2 text-[11px] leading-none" style={{ backgroundColor: 'var(--surface-alt)', color: 'var(--text)', border: '1px solid var(--border)' }}>Confirm Worthless</button>
                         )}
-                        {canManageAssignment && shareTotals.count === 0 && <button type="button" onClick={() => onManageAssignment(lifecycleTrade)} className="h-7 rounded px-2 text-[11px] leading-none" style={{ backgroundColor: 'var(--accent-bg)', color: 'var(--accent-light)', border: '1px solid var(--accent-border)' }}>Confirm Assignment</button>}
+                        {(canManageAssignment || (multiLot && hasAssignment)) && <button type="button"
+                          onClick={() => multiLot ? onEdit(trade) : onManageAssignment(lifecycleTrade)}
+                          className="portfolio-shares-action rounded px-2 text-[11px] leading-none"
+                          style={{ backgroundColor: 'var(--accent-bg)', color: 'var(--accent-light)', border: '1px solid var(--accent-border)' }}>
+                          {multiLot ? 'Manage entries' : lifecycleTrade.assignment ? 'Manage shares' : 'Confirm assignment'}
+                        </button>}
                         {canEnterExpirationPrice && (
                           <button type="button" onClick={() => onManualExpirationClose(lifecycleTrade)} className="h-7 rounded px-2 text-[11px] leading-none" title="Enter the underlying price at expiration" style={{ backgroundColor: 'var(--surface-alt)', color: 'var(--text)', border: '1px solid var(--border)' }}>Enter Exp. Price</button>
                         )}
@@ -3429,21 +3526,21 @@ function ArchiveHistorySection({
               </Fragment>;
                 })}
               <tr className="portfolio-history-grand-total" aria-label="History totals">
-                <td className="px-2 py-1.5 text-left font-semibold whitespace-nowrap"><HistoryAggregateValue value="TOTALS" /></td>
+                <td className="px-2 py-1.5 text-left font-semibold whitespace-nowrap"><HistoryAggregateValue value="TOTALS" />{strategyTotals && <small className="portfolio-performance-note">{strategyCoverage(strategyTotals)}</small>}</td>
                 <td /><td />
                 <td className="px-2 py-1.5 text-right font-mono tabular-nums"><HistoryAggregateValue value={String(visibleGrandTotals.contractCount)} /></td>
                 <td className="px-2 py-1.5 text-right font-mono tabular-nums"><HistoryAggregateValue value={formatCurrency(visibleGrandTotals.grossRisk, 0)} /></td>
                 <td />
-                <td className="px-2 py-1.5 text-right font-mono tabular-nums" title="Gross-Risk-weighted average of known holding periods."><HistoryAggregateValue value={formatAverageDays(visibleGrandTotals.weightedAverageDaysHeld)} /></td>
+                <td className="px-2 py-1.5 text-right font-mono tabular-nums" title="Gross-Risk-weighted average of known holding periods."><HistoryAggregateValue value={formatAverageDays(strategyTotals ? strategyTotals.daysHeld : visibleGrandTotals.weightedAverageDaysHeld)} /></td>
                 <td />
                 <td className="px-2 py-1.5 text-right font-mono tabular-nums" title="Canonical Entry NY weighted by Gross Risk."><HistoryAggregateValue value={formatPctValue(visibleGrandTotals.weightedAverageNy)} /></td>
                 <td className="px-2 py-1.5 text-right font-mono tabular-nums" title={`Gross-Risk-weighted average of known entry VIX values. Coverage: ${formatHistoryCoverage(visibleGrandTotals.entryVixCoverage)}.`}><HistoryAggregateValue value={isFiniteNumber(visibleGrandTotals.weightedAverageEntryVix) ? visibleGrandTotals.weightedAverageEntryVix.toFixed(1) : DASH} /></td>
                 <td className="px-2 py-1.5 text-right font-mono tabular-nums" title={`Gross-Risk-weighted average of known contract Entry IV values. Coverage: ${formatHistoryCoverage(visibleGrandTotals.entryIvCoverage)}.`}><HistoryAggregateValue value={formatPercentPoints(visibleGrandTotals.weightedAverageEntryIv, 1)} /></td>
                 <td />
                 <td className="px-2 py-1.5 text-right font-mono tabular-nums"><HistoryAggregateValue value={formatCurrency(visibleGrandTotals.premium, 0)} /></td>
-                <td className="px-2 py-1.5 text-right font-mono tabular-nums portfolio-history-grand-total__pnl" style={{ color: pnlColor(visibleGrandTotals.realizedPnl) }}><HistoryAggregateValue value={formatCurrency(visibleGrandTotals.realizedPnl)} /></td>
-                <td className="px-2 py-1.5 text-right font-mono tabular-nums" title="Gross-Risk-weighted average of individual position Realized AY values."><HistoryAggregateValue value={formatPctValue(visibleGrandTotals.weightedAverageRealizedIrr)} /></td>
-                <td className="px-2 py-1.5 text-right font-mono tabular-nums" title="Premium-weighted average of individual position capture values."><HistoryAggregateValue value={formatPctValue(visibleGrandTotals.weightedAveragePercentCaptured)} /></td>
+                <td className="px-2 py-1.5 text-right font-mono tabular-nums portfolio-history-grand-total__pnl" style={{ color: pnlColor(strategyTotals ? strategyTotals.pnl : visibleGrandTotals.realizedPnl) }}><HistoryAggregateValue value={formatCurrency(strategyTotals ? strategyTotals.pnl : visibleGrandTotals.realizedPnl)} /></td>
+                <td className="px-2 py-1.5 text-right font-mono tabular-nums" title={shareMetrics ? strategyAyDetail : "Gross-risk-weighted average of individual realized AY values."}><HistoryAggregateValue value={formatPctValue(strategyTotals ? strategyTotals.ay : visibleGrandTotals.weightedAverageRealizedIrr)} /></td>
+                <td className="px-2 py-1.5 text-right font-mono tabular-nums" title={ratioDetail}><HistoryAggregateValue value={formatPctValue(strategyTotals ? strategyTotals.pnlOverPremium : visibleGrandTotals.weightedAveragePercentCaptured)} /></td>
                 <td className="px-2 py-1.5 text-right font-mono tabular-nums" title={`Gross-Risk-weighted average of known Entry Delta values. Coverage: ${formatHistoryCoverage(visibleGrandTotals.entryDeltaCoverage)}.`}><HistoryAggregateValue value={formatDelta(visibleGrandTotals.weightedAverageEntryDelta)} /></td>
                 <td /><td />
               </tr>

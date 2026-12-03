@@ -57,6 +57,7 @@ export async function threeLayerCache<T>(
 
 export interface BatchPriceData {
   [ticker: string]: {
+    providerSymbol?: string | null;
     price: number | null;
     change: number | null;
     changePct: number | null;

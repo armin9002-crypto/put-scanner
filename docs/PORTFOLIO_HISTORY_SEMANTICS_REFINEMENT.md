@@ -43,6 +43,16 @@ Pending records and records without known realized economics are excluded. Inval
 
 Average Days Held retains its current arithmetic and is displayed to one decimal place.
 
+## Assigned Share Metrics
+
+History selects Assigned Share Metrics while any confirmed archived lot has shares remaining. Final liquidation restores the option default unless the user explicitly selected a mode. Filters, quote availability and navigation to Options preserve an explicit choice. Both modes use the same source lots and chart area.
+
+For a confirmed assignment, total strategy P&L adds realized net sale proceeds less their allocated economic basis to the value of remaining shares less remaining economic basis. The acquisition basis already includes the original net premium credit. Each disposed fraction earns a simple annualized return over the days from put sale to its actual sale. The remaining fraction uses the verified quote date. Strategy AY averages those returns by their allocated original gross risk and uses the same weighting across lots. A zero-day contribution has unavailable AY. Days Held ends on the last disposition or the applicable mark. P&L / Premium divides the population's total strategy P&L by its original net premium.
+
+The chart attributes ordinary positions to expiration and assigns confirmed share investments to their assignment cohort, including later sales and price changes. An unknown date gets an Unallocated bucket. Incomplete valuations display coverage and suppress totals that require the missing slice. Stale values use their displayed as-of date. Rolling option analytics continue to use their established realized methodology.
+
+For two SOXL $50 puts written August 31, 2026 and assigned November 20, $456.68 net premium reduces $10,000 acquisition cost to $9,543.32. The December 1 mark of $45.67 values 200 shares at $9,134. The November cohort includes −$409.32 once, with −16.24% Strategy AY over 92 days and −89.63% P&L / Premium. Realized P&L remains $0 until a sale.
+
 ## Entry Delta and notional summaries
 
 **Wtd. Avg. Entry Delta** uses canonical historical Gross Risk:
@@ -65,7 +75,7 @@ The monthly realized chart groups resolved trades by option expiration `YYYY-MM`
 
 ## History grouping and fields
 
-History supports **Year**, **Expiry**, **Underlying**, and **None**, with local component default **Year** and grouped groups initially collapsed. No new durable preference or account state is introduced. Year is the option expiration year, not entry, close, or archive year. It is one aggregate level, not nested expiries. Invalid expiration data maps deterministically to **Unknown**. Every group reuses canonical History realized P&L and reports trade/contract totals.
+History supports **Year**, **Expiry**, **Underlying**, and **None**, with local component default **Year** and grouped groups initially collapsed. No new durable preference or account state is introduced. In Option Entry Metrics, Year is the option expiration year. It is one aggregate level, not nested expiries. Invalid expiration data maps deterministically to **Unknown**. Each group reports trade and contract totals using the selected performance mode.
 
 History field semantics are:
 

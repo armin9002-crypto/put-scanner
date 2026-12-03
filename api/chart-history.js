@@ -77,17 +77,48 @@ function parseDateOnly(value) {
   return Number.isFinite(timestamp) ? Math.floor(timestamp / 1000) : null;
 }
 
+function isoDateFromSeconds(value) {
+  return new Date(value * 1000).toISOString().slice(0, 10);
+}
+
+function assignmentBasisResponse(body, ticker, from, through) {
+  // Do not turn an empty/partial chart response into evidence that no split
+  // occurred. The client verifies every expected market session before using
+  // this public provider evidence to admit a newer share mark.
+  return {
+    ticker,
+    providerSymbol: body.providerSymbol,
+    from,
+    through,
+    sessions: body.points.map(point => point.date.slice(0, 10)),
+    splitEvidenceComplete: body.splitEvidenceComplete === true,
+    splits: body.corporateActions.filter(action => action.type === 'split').map(action => ({
+      date: action.date.slice(0, 10),
+      numerator: action.numerator,
+      denominator: action.denominator,
+      splitRatio: action.splitRatio,
+    })),
+    fetchedAt: body.fetchedAt,
+  };
+}
+
 export default async function handler(req, res) {
   const observation = observeMarketRequest(req, res, { endpoint: 'chart-history', tickerCount: 1 });
   const ticker = typeof req.query.ticker === 'string' ? req.query.ticker.trim().toUpperCase() : '';
   const timeframe = typeof req.query.timeframe === 'string' ? req.query.timeframe : '1D';
+  const mode = typeof req.query.mode === 'string' ? req.query.mode : null;
   const start = parseDateOnly(req.query.start);
   const end = parseDateOnly(req.query.end);
+  const assignmentBasis = mode === 'assignment-basis';
+  if (assignmentBasis && (!start || !end || end <= start || end - start > 366 * 100 * 86400
+    || isoDateFromSeconds(start) !== req.query.start || isoDateFromSeconds(end) !== req.query.end)) {
+    return res.status(400).json({ error: 'Assignment basis requires an explicit date range.' });
+  }
   const hasDateRange = start != null && end != null && end > start;
   const config = hasDateRange
     ? {
       interval: '1d',
-      maxPoints: 10000,
+      maxPoints: assignmentBasis ? 36600 : 10000,
       cacheControl: 'public, s-maxage=86400, stale-while-revalidate=604800',
       period1: start,
       period2: end,
@@ -108,9 +139,12 @@ export default async function handler(req, res) {
 
   try {
     const body = await fetchYahooChartHistory({ ticker, timeframe, config, signal: observation.signal });
+    if (assignmentBasis) config.cacheControl = 'private, no-store';
     res.setHeader('Cache-Control', config.cacheControl);
     res.setHeader('X-PutScanner-Cache-Strategy', config.cacheControl);
-    return res.status(200).json(body);
+    return res.status(200).json(assignmentBasis
+      ? assignmentBasisResponse(body, ticker, String(req.query.start), isoDateFromSeconds(end - 86_400))
+      : body);
   } catch (e) {
     return res.status(500).json({ error: e.message || 'Failed to fetch chart history' });
   }

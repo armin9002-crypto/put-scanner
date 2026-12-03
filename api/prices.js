@@ -48,7 +48,9 @@ export default async function handler(req, res) {
     const price = regularMarketPrice ?? closes.at(-1) ?? null;
     // Historical chart closes may be restated after a split. Only date the
     // as-traded regular quote for share-basis-sensitive assignment marks.
-    const priceObservedAt = regularMarketPrice != null ? regularMarketTime : null;
+    const compatibleShareQuote = meta.symbol === item.symbol && meta.currency === 'USD'
+      && meta.exchangeTimezoneName === 'America/New_York';
+    const priceObservedAt = compatibleShareQuote && regularMarketPrice != null ? regularMarketTime : null;
     const previousClose = normalizePositiveNumber(meta.chartPreviousClose ?? meta.previousClose);
     const high52w = normalizePositiveNumber(meta.fiftyTwoWeekHigh);
     const low52w = normalizePositiveNumber(meta.fiftyTwoWeekLow);
@@ -58,6 +60,9 @@ export default async function handler(req, res) {
     const change = price != null && previousClose != null ? price - previousClose : null;
 
     prices[item.symbol] = {
+      // The batched request key is not provenance. Carry Yahoo's normalized
+      // symbol so share-basis-sensitive consumers can require exact identity.
+      providerSymbol: typeof meta.symbol === 'string' ? meta.symbol.trim().toUpperCase() : null,
       price,
       change,
       changePct: percentChange(price, previousClose),

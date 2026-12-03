@@ -45,6 +45,7 @@ export interface PortfolioOriginPresentation {
   analyticsExpanded: boolean;
   mobileHistoryOpen: boolean;
   onlyShowEtfs?: boolean;
+  historyMetricsMode?: 'shares' | 'options';
   historyOutcomeFilter?: 'all' | 'expired_worthless' | 'closed' | 'expired_itm' | 'assigned' | 'holding' | 'partially_sold' | 'sold' | 'unconfirmed';
   historyGroupMode?: 'year' | 'expiration' | 'underlying' | 'none';
   historySortField?: string | null;
@@ -170,7 +171,7 @@ function validPresentation(kind: OptionsOriginKind, value: unknown): value is Op
       && typeof value.showNominalYields === 'boolean';
   }
   if (kind === 'portfolio') {
-    return hasOnlyKeys(value, ['sortField', 'sortDir', 'groupMode', 'mobileAnalytics', 'analyticsExpanded', 'mobileHistoryOpen', 'onlyShowEtfs', 'historyOutcomeFilter', 'historyGroupMode', 'historySortField', 'historySortDir', 'collapsedHistoryGroups', 'historicalMetric', 'historicalWindowMonths'])
+    return hasOnlyKeys(value, ['sortField', 'sortDir', 'groupMode', 'mobileAnalytics', 'analyticsExpanded', 'mobileHistoryOpen', 'onlyShowEtfs', 'historyMetricsMode', 'historyOutcomeFilter', 'historyGroupMode', 'historySortField', 'historySortDir', 'collapsedHistoryGroups', 'historicalMetric', 'historicalWindowMonths'])
       && boundedString(value.sortField)
       && (value.sortDir === 'asc' || value.sortDir === 'desc')
       && boundedString(value.groupMode)
@@ -178,6 +179,7 @@ function validPresentation(kind: OptionsOriginKind, value: unknown): value is Op
       && typeof value.analyticsExpanded === 'boolean'
       && typeof value.mobileHistoryOpen === 'boolean'
       && (value.onlyShowEtfs == null || typeof value.onlyShowEtfs === 'boolean')
+      && (value.historyMetricsMode == null || value.historyMetricsMode === 'options' || value.historyMetricsMode === 'shares')
       && (value.historyOutcomeFilter == null || PORTFOLIO_HISTORY_OUTCOMES.includes(value.historyOutcomeFilter as typeof PORTFOLIO_HISTORY_OUTCOMES[number]))
       && (value.historyGroupMode == null || PORTFOLIO_HISTORY_GROUPS.includes(value.historyGroupMode as typeof PORTFOLIO_HISTORY_GROUPS[number]))
       && (value.historySortField == null || value.historySortField === null || PORTFOLIO_HISTORY_SORT_FIELDS.includes(value.historySortField as typeof PORTFOLIO_HISTORY_SORT_FIELDS[number]))

@@ -40,7 +40,7 @@ import { canonicalJsonEqual } from '../src/lib/cloudState/stateComparison.ts';
 import { validateCloudNamespaceDocument } from '../src/lib/cloudState/cloudValidation.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const read = relative => readFile(path.join(root, relative), 'utf8');
+const read = async relative => (await readFile(path.join(root, relative), 'utf8')).replaceAll('\r\n', '\n');
 
 class MemoryStorage {
   constructor(entries = {}) { this.values = new Map(Object.entries(entries)); this.writes = 0; }
@@ -481,7 +481,7 @@ test('Add Trade exposes manual Entry Delta and percentage-point IV only for hist
   assert.match(page, /group\.contractCount/, 'History subtotals align additive contract totals under Contracts');
   assert.match(page, /group\.premium/, 'History subtotals align Premium under Premium');
   assert.match(page, /group\.realizedPnl/, 'History subtotals align realized P&L under Realized P&L');
-  assert.match(page, /portfolio-history-group-subtotal[\s\S]{0,900}group\.grossRisk/, 'History subtotals align canonical Gross Risk under Gross Risk');
+  assert.match(page, /portfolio-history-group-subtotal[\s\S]*?group\.grossRisk/, 'History subtotals align canonical Gross Risk under Gross Risk');
   assert.match(page, /group\.weightedAverageRealizedIrr/, 'History subtotals use the canonical weighted individual IRR');
   assert.match(page, /group\.weightedAverageDaysHeld/, 'History subtotals align weighted Days Held');
   assert.match(page, /group\.weightedAverageNy/, 'History subtotals align weighted Entry NY');

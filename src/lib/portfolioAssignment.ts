@@ -21,6 +21,14 @@ export interface AssignmentMark {
   observedAt: string;
   basisDate: string;
   stale: boolean;
+  /** Transient provider-evidence coverage; never a user-confirmed basis date. */
+  basisVerifiedThrough?: string;
+  basisAnchor?: string;
+  basisRevision?: string;
+  basisTicker?: string;
+  /** Current shares / recorded shares for an unambiguous provider split. */
+  basisShareMultiplier?: number;
+  derivedSplits?: Array<{ date: string; numerator: number; denominator: number }>;
 }
 
 type AssignmentDates = { soldDate?: string; expiration?: string; today?: string; allowUnknownDate?: boolean };
@@ -118,15 +126,42 @@ export interface AssignmentSaleEconomics {
   annualizedReturn: number | null;
 }
 
-export function assessAssignmentMark(mark: AssignmentMark | null, assignment: PortfolioAssignment, expiration: string, marketDate: string): MarketCoverage {
+/** Provider proof is atomic. Keep the ordered split list and its multiplier together. */
+export function hasConsistentAssignmentProof(mark: AssignmentMark) {
+  const hasProof = [mark.basisVerifiedThrough, mark.basisAnchor, mark.basisTicker, mark.basisRevision,
+    mark.basisShareMultiplier, mark.derivedSplits].some(value => value !== undefined);
+  if (!hasProof) return true;
+  if (mark.basisVerifiedThrough !== mark.basisDate || !isAssignmentIsoDate(mark.basisAnchor)
+    || mark.basisAnchor >= mark.basisDate || !mark.basisTicker || !mark.basisRevision
+    || (mark.derivedSplits !== undefined && !Array.isArray(mark.derivedSplits))) return false;
+  let priorDate = mark.basisAnchor;
+  let multiplier = 1;
+  for (const split of mark.derivedSplits ?? []) {
+    if (!split || !isAssignmentIsoDate(split.date) || split.date <= priorDate || split.date > mark.basisDate
+      || !whole(split.numerator) || !whole(split.denominator) || split.numerator === split.denominator) return false;
+    priorDate = split.date;
+    multiplier *= split.numerator / split.denominator;
+  }
+  return Number.isFinite(multiplier) && multiplier > 0 && mark.basisShareMultiplier === multiplier;
+}
+
+export function assessAssignmentMark(mark: AssignmentMark | null, assignment: PortfolioAssignment, expiration: string, marketDate: string, trade?: Pick<PortfolioTrade, 'updatedAt' | 'ticker'>): MarketCoverage {
   if (!mark) return 'unavailable';
   if (!money(mark.price) || mark.price <= 0 || !isAssignmentIsoDate(mark.basisDate)
     || !Number.isFinite(Date.parse(mark.observedAt)) || usMarketDateIso(mark.observedAt) !== mark.basisDate
-    || mark.basisDate > marketDate) return 'incompatible';
+    || mark.basisDate > marketDate || !hasConsistentAssignmentProof(mark)) return 'incompatible';
   let basisFrom = assignment.date ?? [expiration, assignment.basisConfirmedThrough, assignment.events[0]?.date ?? expiration].sort()[0];
-  for (const event of assignment.events) if (event.kind === 'split') basisFrom = event.date;
+  // A quote before the newest recorded sale/split cannot value the remaining
+  // holding, even if its price basis would otherwise be compatible.
+  for (const event of assignment.events) basisFrom = event.date;
   if (mark.basisDate < basisFrom) return 'incompatible';
-  return mark.basisDate > assignment.basisConfirmedThrough ? 'uncovered' : 'available';
+  const verifiedThrough = mark.basisVerifiedThrough;
+  if (verifiedThrough != null || mark.basisShareMultiplier != null || mark.derivedSplits != null) {
+    if (!trade || verifiedThrough !== mark.basisDate || mark.basisAnchor !== assignment.basisConfirmedThrough
+      || mark.basisRevision !== trade.updatedAt || mark.basisTicker !== trade.ticker
+      || !Number.isFinite(mark.basisShareMultiplier) || (mark.basisShareMultiplier ?? 0) <= 0) return 'incompatible';
+  }
+  return mark.basisDate > assignment.basisConfirmedThrough && verifiedThrough == null ? 'uncovered' : 'available';
 }
 
 export function deriveAssignedLotEconomics(
@@ -171,16 +206,20 @@ export function deriveAssignedLotEconomics(
   if (![acquiredEconomicBasis, remainingGrossRisk, remainingEconomicBasis, realizedPnl].every(Number.isFinite)) return null;
   const marketDate = options.marketDate ?? options.today ?? usMarketDateIso();
   const candidate = remainingShares === 0 ? null : (options.mark === undefined ? trade.latestMarketData?.assignmentMark ?? null : options.mark);
-  const markCoverage = assessAssignmentMark(candidate, assignment, trade.expiration, marketDate);
+  const markCoverage = assessAssignmentMark(candidate, assignment, trade.expiration, marketDate, trade);
   const mark = markCoverage === 'available' && candidate
     ? { ...candidate, stale: candidate.stale || elapsedUsEquityTradingSessions(candidate.basisDate, marketDate) > 0 } : null;
-  const value = remainingShares === 0 ? 0 : mark ? remainingShares * mark.price : null;
+  const shareMultiplier = mark?.basisShareMultiplier ?? 1;
+  const value = remainingShares === 0 ? 0 : mark && Number.isFinite(shareMultiplier) && shareMultiplier > 0
+    ? remainingShares * shareMultiplier * mark.price : null;
   const marketValue = Number.isFinite(value) ? value : null;
   const unrealized = marketValue == null ? null : marketValue - remainingEconomicBasis;
   const unrealizedPnl = Number.isFinite(unrealized) ? unrealized : null;
   const combined = unrealizedPnl == null ? null : realizedPnl + unrealizedPnl;
   return {
     assignment, acquiredEconomicBasis, effectiveBasisPerShare: acquiredEconomicBasis / assignment.acquiredShares,
+    derivedRemainingShares: remainingShares * shareMultiplier,
+    derivedEffectiveBasisPerShare: remainingShares > 0 ? remainingEconomicBasis / (remainingShares * shareMultiplier) : null,
     remainingShares, remainingEconomicBasis, sales, realizedPnl, mark, markCoverage, marketValue, unrealizedPnl,
     combinedPnl: Number.isFinite(combined) ? combined : null,
   };

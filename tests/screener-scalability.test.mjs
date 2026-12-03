@@ -260,7 +260,8 @@ test('expiration discovery accepts no-options as authoritative empty while incom
   assert.equal(dataset.complete, false);
 });
 
-test('expiration availability preserves per-ticker membership for Scanner filtering', async () => {
+test('expiration availability preserves per-ticker membership for Scanner filtering', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-09-14T17:00:00Z') });
   const previousFetch = globalThis.fetch;
   const oct23 = Date.parse('2026-10-23T00:00:00Z') / 1_000;
   const feb19 = Date.parse('2027-02-19T00:00:00Z') / 1_000;

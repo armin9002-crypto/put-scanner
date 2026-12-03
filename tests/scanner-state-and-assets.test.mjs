@@ -36,8 +36,9 @@ test('Scanner expiration restoration preserves the exact selected scope', () => 
   assert.equal(resolveScannerExpiration('lte_30dte'), 'lte_30dte');
 });
 
-test('Scanner expiration state uses market-wide membership and treats partial failures as unknown', () => {
+test('Scanner expiration state uses market-wide membership and treats partial failures as unknown', t => {
   const now = new Date('2026-09-06T12:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now });
   const oct23 = Date.parse('2026-10-23T00:00:00Z') / 1_000;
   const feb19 = Date.parse('2027-02-19T00:00:00Z') / 1_000;
   const availability = { AAA: [oct23, feb19], BBB: [oct23], CCC: [feb19] };

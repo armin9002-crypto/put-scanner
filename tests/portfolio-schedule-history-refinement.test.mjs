@@ -63,8 +63,8 @@ test('History renders canonical Gross Risk and aligned aggregate fields with bul
   assert.match(source, /toggleAllHistoryGroups/);
   assert.match(source, /allHistoryGroupsCollapsed \? 'Expand All' : 'Collapse All'/);
   assert.match(source, /groupMode !== 'none' && visibleGroups.length > 0/);
-  assert.match(source, /Gross-Risk-weighted average of individual position Realized AY values\./);
-  assert.match(source, /formatAverageDays\(group\.weightedAverageDaysHeld\)/);
+  assert.match(source, /Gross-risk-weighted average of individual realized AY values\./);
+  assert.match(source, /group\.strategy \? group\.strategy\.daysHeld : group\.weightedAverageDaysHeld/);
   assert.match(source, /formatCurrency\(historyGrossRisk\(trade\), 0\)/);
   assert.match(source, /group\.entryIvCoverage/);
   assert.doesNotMatch(source, /group\.strike|group\.soldPrice|group\.expirationClosePrice/);
@@ -101,7 +101,7 @@ test('History collapses ordinary groups by default and opens explicit assignment
     assert.ok(next > previous, `${label} follows the requested order`);
     previous = next;
   }
-  assert.match(source, /const chartTitle = `\$\{metricLabel\} by Expiration \$\{periodLabel\}`/);
+  assert.match(source, /by Investment Cohort` : `\$\{metricLabel\} by Expiration \$\{periodLabel\}`/);
   assert.match(source, /aria-label=\{`\$\{metricLabel\} period`\}/);
   assert.match(source, /Only Show ETFs/);
   assert.match(source, /buildHistoryInstrumentScope/);

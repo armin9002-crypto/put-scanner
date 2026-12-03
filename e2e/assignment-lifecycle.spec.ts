@@ -34,7 +34,7 @@ test('assignment-only History marks, liquidates and reloads without option expos
   await page.route('**/api/prices?**', route => {
     prices.push(new URL(route.request().url()).searchParams.get('tickers') ?? '');
     if (failQuote) return route.fulfill({ status: 502, json: { error: 'Synthetic quote failure' } });
-    return route.fulfill({ json: { SOXL: { price: 40, priceObservedAt: Date.parse('2026-11-30T18:00:00Z') / 1000, providerMarketTime: Date.parse('2026-11-30T18:00:00Z') / 1000,
+    return route.fulfill({ json: { SOXL: { providerSymbol: 'SOXL', price: 40, priceObservedAt: Date.parse('2026-11-30T18:00:00Z') / 1000, providerMarketTime: Date.parse('2026-11-30T18:00:00Z') / 1000,
       fiveDay: 1, oneMonth: 1, threeMonth: 1 } } });
   });
   await page.goto('/portfolio', { waitUntil: 'commit' });
@@ -45,7 +45,7 @@ test('assignment-only History marks, liquidates and reloads without option expos
   const cards = history.locator('.portfolio-history-summary-grid');
   await expect(cards).toContainText('-$43.32');
   await expect(cards).toContainText('-$771.66');
-  await expect(cards).toContainText('$728.34');
+  await expect(history.getByLabel('History performance mode')).toHaveValue('shares');
   expect(prices).toEqual(['SOXL']);
   expect(chains).toEqual([]);
   expect(cloud.rows[0].revision).toBe(10);
@@ -70,11 +70,13 @@ test('assignment-only History marks, liquidates and reloads without option expos
   const dialog = page.getByRole('dialog', { name: 'Assigned shares' });
   const economics = dialog.getByRole('region', { name: 'Assigned lot economics' });
   await expect(economics).toContainText('$47.7166');
+  await expect(economics).toContainText('$728.34');
   await expect(economics).toContainText('Current quote');
   await checkChartScale(page, economics.locator('dt'));
   expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
   await economics.scrollIntoViewIfNeeded();
   await page.screenshot({ path: 'e2e-artifacts/assignment-editor-' + info.project.name + '.png' });
+  await dialog.getByText('Advanced reconciliation').click();
   await dialog.getByRole('button', { name: 'Sale', exact: true }).click();
   const sale = dialog.getByRole('group', { name: 'Share sale 2' });
   await expect(sale.getByLabel('Shares sold')).toHaveValue('100');
@@ -87,8 +89,10 @@ test('assignment-only History marks, liquidates and reloads without option expos
   expect(cloud.rows[0].revision).toBe(11);
   const stored = (cloud.rows[0].payload.data as (typeof assigned)[])[0];
   expect(stored.assignment.events).toHaveLength(2);
+  expect(stored.assignment.basisConfirmedThrough).toBe('2026-11-30');
   expect(stored.soldPrice).toBe(2.2834);
   expect(stored).not.toHaveProperty('latestMarketData');
+  await expect(history.getByLabel('History performance mode')).toHaveValue('options');
   await history.getByLabel('Assigned ownership state').selectOption('sold');
   await expect(cards).toContainText('$1,956.68');
   await page.reload({ waitUntil: 'commit' });
@@ -112,7 +116,7 @@ test('legacy reconciliation is lot-scoped and shares one underlying request with
   const requests: URL[] = [];
   page.on('request', request => { if (request.url().includes('/api/')) requests.push(new URL(request.url())); });
   await page.route('**/api/prices?**', route => route.fulfill({ json: { SOXL: {
-    price: 48, priceObservedAt: Date.parse('2026-11-30T18:00:00Z') / 1000,
+    providerSymbol: 'SOXL', price: 48, priceObservedAt: Date.parse('2026-11-30T18:00:00Z') / 1000,
     fiveDay: 1, oneMonth: 1, threeMonth: 1,
   } } }));
   await page.goto('/portfolio', { waitUntil: 'commit' });
@@ -123,16 +127,17 @@ test('legacy reconciliation is lot-scoped and shares one underlying request with
   if (portrait) await history.locator('.portfolio-history-mobile-row__summary:visible').click();
   await history.getByRole('button', { name: /confirm assignment/i }).click();
   const dialog = page.getByRole('dialog', { name: 'Assigned shares' });
-  await expect(dialog.getByLabel('Acquired shares')).toHaveValue('');
-  await expect(dialog.getByLabel('Assignment date (if known)')).toHaveValue('');
-  await dialog.getByRole('button', { name: /Use standard delivery/ }).click();
   await expect(dialog.getByLabel('Acquired shares')).toHaveValue('200');
+  await expect(dialog.getByLabel('Gross acquisition cost ($)')).toHaveValue('9000');
+  await expect(dialog.getByLabel('Acquisition fees ($)')).toHaveValue('0');
+  await expect(dialog.getByLabel('Assignment date (if known)')).toHaveValue('');
+  await expect(dialog.getByLabel('Assignment basis preview')).toContainText('$456.68');
+  await expect(dialog.getByLabel('Basis confirmed through')).toBeHidden();
+  await dialog.getByText('Advanced reconciliation').click();
   await dialog.getByLabel('Assigned contracts').fill('1');
-  await expect(dialog.getByLabel('Acquired shares')).toHaveValue('');
-  await dialog.getByRole('button', { name: /Use standard delivery/ }).click();
+  await expect(dialog.getByLabel('Acquired shares')).toHaveValue('100');
   await expect(dialog.getByLabel('Gross acquisition cost ($)')).toHaveValue('4500');
-  await dialog.getByLabel('Acquisition fees ($)').fill('0');
-  await dialog.getByRole('button', { name: /I still hold all these shares/ }).click();
+  await dialog.getByRole('button', { name: /I still hold all acquired shares/ }).click();
   await page.screenshot({ path: 'e2e-artifacts/assignment-legacy-' + info.project.name + '.png' });
   await dialog.getByRole('button', { name: 'Confirm assignment' }).click();
   await expect(dialog).toHaveCount(0);

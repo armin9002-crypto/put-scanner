@@ -4619,6 +4619,7 @@ td {
 }
 
 .portfolio-history-mobile-grand-total__secondary {
+  flex-wrap: wrap;
   grid-column: 1 / -1;
   display: flex !important;
   justify-content: flex-end;
@@ -4663,6 +4664,19 @@ td {
   justify-content: space-between;
   gap: 0.75rem;
   margin-bottom: 0.45rem;
+}
+
+.portfolio-shares-action { min-height: 1.75rem; }
+@media (pointer: coarse) { .portfolio-history-actions > button.portfolio-shares-action { min-height: 2.75rem; } }
+
+.portfolio-cohort-note, .portfolio-performance-note {
+  color: var(--text-muted);
+  font-size: var(--font-micro);
+  line-height: 1.4;
+}
+.portfolio-realized-pnl-chart__slot:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .portfolio-realized-pnl-chart__controls {
@@ -6724,7 +6738,7 @@ details[open] > summary > .lucide-chevron-down { transform: rotate(180deg); }
 }
 
 @media (min-width: 768px) {
-  .portfolio-history-controls:has(select[aria-label="History summary metrics"]),
+  .portfolio-history-controls:has(select[aria-label="History performance mode"]),
   .portfolio-history-controls:has(select[aria-label="Assigned ownership state"]) {
     display: flex;
     flex-wrap: wrap;
@@ -6752,6 +6766,18 @@ details[open] > summary > .lucide-chevron-down { transform: rotate(180deg); }
 .assignment-panel button { min-height:2rem; padding:.25rem .55rem; border-radius:.4rem; font-size:calc(.75rem * var(--ui-text-scale)); }
 .assignment-panel button:disabled { opacity:.55; }
 .assignment-panel .assignment-link { padding-left:0; color:var(--accent-light); text-align:left; }
+.assignment-standard { margin-top:.35rem; padding:.65rem; border:1px solid var(--border); border-radius:.55rem; background:var(--surface-alt); }
+.assignment-section-heading { display:flex; justify-content:space-between; gap:.5rem; }
+.assignment-standard-note { margin-top:-.1rem; }
+.assignment-confirmation[aria-pressed="true"] { color:var(--positive); border-color:var(--positive); }
+.assignment-preview { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.45rem; margin:.5rem 0; padding:.5rem; border-radius:.4rem; background:color-mix(in srgb,var(--surface) 75%,transparent); }
+.assignment-preview dt { font-size:calc(.65rem * var(--ui-text-scale)); color:var(--text-muted); }
+.assignment-preview dd { margin-top:.1rem; font:600 calc(.78rem * var(--ui-text-scale))/1.35 ui-monospace,monospace; }
+.assignment-panel .assignment-confirmation { width:100%; min-height:2.35rem; margin-top:.25rem; border:1px solid var(--accent-border); color:var(--accent-light); background:var(--accent-bg); font-weight:600; text-align:left; }
+.assignment-advanced { margin-top:.7rem; border-top:1px solid var(--border); padding-top:.6rem; }
+.assignment-advanced summary { cursor:pointer; color:var(--text); font-size:calc(.78rem * var(--ui-text-scale)); font-weight:650; }
+.assignment-advanced > p { margin-top:.35rem; }
+.assignment-advanced .assignment-split-warning { padding:.45rem; border-left:2px solid var(--yellow); border-radius:.25rem; color:var(--text); background:var(--yellow-bg); }
 .assignment-events-heading { margin-top:.7rem; padding-top:.55rem; border-top:1px solid var(--border); }
 .assignment-events-heading div { display:flex; gap:.35rem; }
 .assignment-events-heading button { display:inline-flex; align-items:center; gap:.2rem; border:1px solid var(--border); }
@@ -6768,7 +6794,8 @@ details[open] > summary > .lucide-chevron-down { transform: rotate(180deg); }
   .assignment-backdrop { padding:0; align-items:end; }
   .assignment-panel { max-height:95dvh; width:100%; border-radius:.85rem .85rem 0 0; }
   .assignment-panel footer { padding-bottom:max(.7rem,env(safe-area-inset-bottom)); }
-  .assignment-grid,.assignment-economics dl { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .assignment-grid,.assignment-economics dl,.assignment-preview { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .assignment-field input { min-height:2.75rem; font-size:max(16px,calc(16px * var(--ui-text-scale))); }
   .assignment-panel button { min-height:2.75rem; }
+  .assignment-panel .assignment-confirmation { min-height:2.75rem; }
 }

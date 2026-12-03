@@ -2,7 +2,7 @@ import { normalizeMarketTimestamp } from './marketTimestamp.ts';
 import type { MarketTimestampSource } from './marketTimestamp.ts';
 import type { OptionIntegrityReasonCode, OptionIntegrityStatus } from './types.ts';
 import { reconcilePortfolioTradeEconomics } from './portfolioRealizedEconomics.ts';
-import { deriveAssignedLotEconomics, isAssignmentIsoDate, validatePortfolioAssignment, type PortfolioAssignment, type AssignmentMark } from './portfolioAssignment.ts';
+import { deriveAssignedLotEconomics, hasConsistentAssignmentProof, isAssignmentIsoDate, validatePortfolioAssignment, type PortfolioAssignment, type AssignmentMark } from './portfolioAssignment.ts';
 
 export type PortfolioTradeStatus = 'open' | 'closed' | 'expired' | 'assigned' | 'expired_price_pending';
 export type PortfolioResolutionType = 'expired_worthless' | 'expired_itm' | 'expired_price_pending';
@@ -24,6 +24,7 @@ export interface PortfolioTradeSnapshot {
 
 export interface PortfolioMarketData {
   assignmentMark?: AssignmentMark;
+  assignmentBasisIssue?: 'split_conflict' | 'fractional_shares';
   /** Device-local current-market facts. These are excluded from cloud payloads and durable revisions. */
   underlyingPrice?: number | null;
   optionBid?: number | null;
@@ -257,12 +258,27 @@ function normalizeMarketData(value: unknown): PortfolioMarketData | undefined {
   });
 
   if (typeof value.lastFallbackOnly === 'boolean') marketData.lastFallbackOnly = value.lastFallbackOnly;
+  if (value.assignmentBasisIssue === 'split_conflict' || value.assignmentBasisIssue === 'fractional_shares') {
+    marketData.assignmentBasisIssue = value.assignmentBasisIssue;
+  }
   const mark = value.assignmentMark;
   if (isRecord(mark) && typeof mark.price === 'number' && Number.isFinite(mark.price) && mark.price > 0
     && isAssignmentIsoDate(mark.basisDate)
     && typeof mark.stale === 'boolean') {
     const observedAt = normalizeIsoTimestamp(mark.observedAt);
-    if (observedAt) marketData.assignmentMark = { price: mark.price, observedAt, basisDate: mark.basisDate, stale: mark.stale };
+    if (observedAt) {
+      // Validate the complete proof before narrowing it to the supported fields.
+      const candidate = mark as unknown as AssignmentMark;
+      if (hasConsistentAssignmentProof(candidate)) {
+        marketData.assignmentMark = { price: mark.price, observedAt, basisDate: mark.basisDate, stale: mark.stale,
+          ...(candidate.basisVerifiedThrough ? {
+            basisVerifiedThrough: candidate.basisVerifiedThrough, basisAnchor: candidate.basisAnchor,
+            basisTicker: candidate.basisTicker, basisRevision: candidate.basisRevision,
+            basisShareMultiplier: candidate.basisShareMultiplier,
+            derivedSplits: candidate.derivedSplits?.map(({ date, numerator, denominator }) => ({ date, numerator, denominator })),
+          } : {}) };
+      }
+    }
   }
   if (['current', 'quote_inconsistent', 'refresh_failed', 'unavailable', 'no_usable_price'].includes(String(value.refreshOutcome))) marketData.refreshOutcome = value.refreshOutcome as PortfolioMarketData['refreshOutcome'];
   if (['clean', 'degraded', 'invalid'].includes(String(value.optionIntegrityStatus))) marketData.optionIntegrityStatus = value.optionIntegrityStatus as OptionIntegrityStatus;

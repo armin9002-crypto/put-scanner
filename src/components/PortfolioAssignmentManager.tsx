@@ -4,6 +4,7 @@ import { assignmentDaysBetween, deriveAssignedLotEconomics, validatePortfolioAss
 import { useBlockingOverlayBehavior } from '../lib/blockingOverlay';
 import { formatCurrency } from '../lib/format';
 import { usMarketDateIso } from '../lib/portfolioEntryDelta';
+import { calculatePremiumCollected } from '../lib/portfolioMetrics';
 import type { PortfolioTrade } from '../lib/portfolioStorage';
 
 interface Props {
@@ -36,11 +37,15 @@ export default function PortfolioAssignmentManager({ trade, onSave, onClose }: P
   const today = usMarketDateIso();
   const [quantity, setQuantity] = useState<DraftNumber>(trade.contracts);
   const [date, setDate] = useState(existing?.date ?? '');
-  const [shares, setShares] = useState<DraftNumber>(existing?.acquiredShares ?? '');
-  const [cost, setCost] = useState<DraftNumber>(existing?.grossCost ?? '');
-  const [fees, setFees] = useState<DraftNumber>(existing?.acquisitionFees ?? '');
+  // A standard listed contract delivers 100 shares at strike. These are
+  // suggestions, not inferred broker facts: a separate confirmation is still
+  // required before a new assignment can be saved.
+  const [shares, setShares] = useState<DraftNumber>(existing?.acquiredShares ?? trade.contracts * 100);
+  const [cost, setCost] = useState<DraftNumber>(existing?.grossCost ?? trade.contracts * 100 * trade.strike);
+  const [fees, setFees] = useState<DraftNumber>(existing?.acquisitionFees ?? 0);
   const [through, setThrough] = useState(existing?.basisConfirmedThrough ?? '');
   const [events, setEvents] = useState<PortfolioAssignmentEvent[]>(existing?.events ?? []);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const overlay = useRef<HTMLDivElement>(null);
@@ -51,21 +56,56 @@ export default function PortfolioAssignmentManager({ trade, onSave, onClose }: P
   const contracts = asNumber(quantity);
   const assignment = { date: date || null, acquiredShares: asNumber(shares), grossCost: asNumber(cost), acquisitionFees: asNumber(fees), basisConfirmedThrough: through, events };
   const validQuantity = Number.isSafeInteger(contracts) && contracts > 0 && contracts <= trade.contracts;
-  const draft = deriveAssignedLotEconomics({ ...trade, status: 'assigned', contracts, assignment,
-    assignmentSource: trade.assignmentSource ?? (allowUnknownDate ? { contracts: trade.contracts, status: 'assigned' } : undefined) }, { today });
+  const suggestedPremium = validQuantity ? calculatePremiumCollected({ ...trade, contracts }) : null;
+  const previewBasis = suggestedPremium != null && Number.isFinite(asNumber(cost)) && Number.isFinite(asNumber(fees))
+    ? asNumber(cost) + asNumber(fees) - suggestedPremium : null;
   const market = trade.latestMarketData?.assignmentMark;
+  const derivedSplits = market?.derivedSplits ?? [];
+  const shareEventsChanged = JSON.stringify(events) !== JSON.stringify(existing?.events ?? []);
+  const draft = deriveAssignedLotEconomics({ ...trade, status: 'assigned', contracts, assignment,
+    assignmentSource: trade.assignmentSource ?? (allowUnknownDate ? { contracts: trade.contracts, status: 'assigned' } : undefined) },
+  { today, ...(derivedSplits.length > 0 && shareEventsChanged ? { mark: null } : {}) });
+  const hasUnreconciledDerivedSplit = derivedSplits.some(derived => !events.some(event => event.kind === 'split'
+    && event.date === derived.date && event.numerator === derived.numerator && event.denominator === derived.denominator));
   const lastSale = draft?.sales[draft.sales.length - 1];
-  const end = draft?.remainingShares === 0 && lastSale ? lastSale.date : today;
-  const markStatus = !draft ? '' : draft.remainingShares === 0 ? 'Liquidated' : draft.mark ? (draft.mark.stale ? 'Stale quote · review the confirmed share basis' : 'Current quote')
-    : draft.markCoverage === 'uncovered' ? 'Confirm share basis through ' + market?.basisDate
+  const end = draft?.remainingShares === 0 && lastSale ? lastSale.date : draft?.mark?.basisDate;
+  const issue = trade.latestMarketData?.assignmentBasisIssue;
+  const markStatus = issue === 'split_conflict' ? 'Broker and provider split histories differ. Review the broker events in Advanced.'
+    : issue === 'fractional_shares' ? 'Check the post-split share balance and any cash in lieu against the broker record in Advanced.'
+    : !draft ? '' : draft.remainingShares === 0 ? 'Liquidated' : draft.mark ? (draft.mark.stale ? 'Stale quote' : 'Current quote')
+    : draft.markCoverage === 'uncovered' ? 'Market history does not yet cover this quote'
     : draft.markCoverage === 'incompatible' ? 'Quote and share basis differ' : existing ? 'Quote unavailable' : 'Quote fetched after confirmation';
   const updateEvent = (index: number, patch: Partial<PortfolioAssignmentEvent>) =>
     setEvents(current => current.map((event, i) => i === index ? { ...event, ...patch } as PortfolioAssignmentEvent : event));
+
+  function confirmOwnership() {
+    if (hasUnreconciledDerivedSplit) {
+      setError('Provider split evidence needs broker reconciliation before confirming ownership through today. Record the verified split in Advanced or review it with your broker.');
+      setAdvancedOpen(true);
+      return;
+    }
+    setError('');
+    setThrough(today);
+  }
+
+  function addSale() {
+    if (hasUnreconciledDerivedSplit) {
+      setError('Review the provider split evidence with your broker and record the verified split before adding a sale. Provider evidence is not saved as a broker event.');
+      setAdvancedOpen(true);
+      return;
+    }
+    setEvents(current => [...current, { kind: 'sale', date: today, shares: draft?.remainingShares ?? NaN, price: NaN, fees: 0 }]);
+  }
 
   async function save() {
     if (submitting.current) return;
     const validation = validatePortfolioAssignment(assignment, { ...trade, today, allowUnknownDate });
     if (!validQuantity) return setError('Enter a whole contract quantity within this lot.');
+    if (hasUnreconciledDerivedSplit && (shareEventsChanged || through !== existing?.basisConfirmedThrough)) {
+      setAdvancedOpen(true);
+      return setError('Provider split evidence needs broker reconciliation before changing share facts. Record the verified split in Advanced first.');
+    }
+    if (!through) return setError('Confirm your share ownership or record the reconciled activity in Advanced.');
     if (!validation.valid || !draft) return setError(validation.errors[0] ?? 'The acquisition or sale economics are invalid.');
     submitting.current = true;
     setSaving(true);
@@ -98,28 +138,44 @@ export default function PortfolioAssignmentManager({ trade, onSave, onClose }: P
               {trade.finalOptionValue != null && ' · recorded final option value ' + formatCurrency(trade.finalOptionValue)}
               {trade.realizedPnl != null && ' · previously recorded P&L ' + formatCurrency(trade.realizedPnl)}</p>
           </details>}
+        <section className="assignment-standard" aria-labelledby="assignment-standard-title">
+          <div className="assignment-section-heading"><div><h3 id="assignment-standard-title">{existing ? 'Confirmed acquisition' : 'Suggested delivery'}</h3><p>{contracts} {contracts === 1 ? 'contract' : 'contracts'} · {shares || '—'} shares · {formatCurrency(asNumber(cost))} before fees</p></div></div>
         <div className="assignment-grid">
-          <NumericField label="Assigned contracts" value={quantity} onChange={value => {
-            if (quantity !== value) {
-              setShares('');
-              setCost('');
-            }
-            setQuantity(value);
-          }} step="1" />
           <Field label={allowUnknownDate ? 'Assignment date (if known)' : 'Assignment date'}><input type="date" min={trade.soldDate} max={today < trade.expiration ? today : trade.expiration} value={date} onChange={e => setDate(e.target.value)} /></Field>
-          <NumericField label="Acquired shares" value={shares} onChange={setShares} step="1" />
-          <NumericField label="Gross acquisition cost ($)" value={cost} onChange={setCost} />
           <NumericField label="Acquisition fees ($)" value={fees} onChange={setFees} />
-          <Field label="Basis confirmed through"><input type="date" value={through} min={date} max={today} onChange={e => setThrough(e.target.value)} /></Field>
         </div>
-        {!existing && validQuantity && <button type="button" className="assignment-link" onClick={() => { setShares(contracts * 100); setCost(contracts * 100 * trade.strike); }}>
-          Use standard delivery · {contracts * 100} shares at {formatCurrency(trade.strike)}
+        <dl className="assignment-preview" aria-label="Assignment basis preview">
+          <div><dt>Original net premium</dt><dd>{formatCurrency(suggestedPremium)}</dd></div>
+          <div><dt>Effective economic basis</dt><dd>{formatCurrency(previewBasis)}</dd></div>
+          <div><dt>Basis / acquired share</dt><dd>{formatCurrency(previewBasis != null && Number.isFinite(asNumber(shares)) && asNumber(shares) > 0 ? previewBasis / asNumber(shares) : null, 4)}</dd></div>
+        </dl>
+        {(!existing || advancedOpen) && <button type="button" className="assignment-confirmation" aria-pressed={through === today} onClick={confirmOwnership}>
+          {through === today ? 'Ownership confirmed through today' : events.length ? 'Confirm recorded shares and activity through today' : 'I still hold all acquired shares with no sales or splits through today'}
         </button>}
-        {validQuantity && contracts < trade.contracts && <p>{trade.contracts - contracts} contract(s) keep their recorded option status.</p>}
-        <button type="button" className="assignment-link" onClick={() => setThrough(today)}>{events.length ? 'Confirm recorded sales and splits through today' : 'I still hold all these shares with no splits through today'}</button>
-        <p>Include any sales or splits before confirming. Prices use the last share basis you confirmed. Mixed or cash-only deliverables require broker reconciliation.</p>
+        </section>
+        <details className="assignment-advanced" open={advancedOpen} onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
+          <summary>Advanced reconciliation</summary>
+          <p>Use for partial assignments, nonstandard delivery, historical sales, splits, or corrections.</p>
+          {derivedSplits.length > 0 && <p className="assignment-split-warning" role="status">Provider evidence shows {derivedSplits.map(split => `${split.numerator}-for-${split.denominator} on ${split.date}`).join(', ')}. It is not a broker record; add the verified split below before recording a sale or advancing ownership confirmation.</p>}
+          <div className="assignment-grid">
+            <NumericField label="Assigned contracts" value={quantity} onChange={value => {
+              if (quantity !== value) {
+                if (existing) { setShares(''); setCost(''); }
+                else {
+                  const next = asNumber(value);
+                  setShares(Number.isFinite(next) ? next * 100 : '');
+                  setCost(Number.isFinite(next) ? next * 100 * trade.strike : '');
+                }
+              }
+              setQuantity(value);
+            }} step="1" />
+            <NumericField label="Acquired shares" value={shares} onChange={setShares} step="1" />
+            <NumericField label="Gross acquisition cost ($)" value={cost} onChange={setCost} />
+            <Field label="Basis confirmed through"><input type="date" value={through} min={date} max={today} onChange={e => setThrough(e.target.value)} /></Field>
+          </div>
+          {validQuantity && contracts < trade.contracts && <p>{trade.contracts - contracts} contract(s) keep their recorded option status.</p>}
         <div className="assignment-events-heading"><h3>Sales and splits</h3><div>
-          <button type="button" onClick={() => setEvents([...events, { kind: 'sale', date: today, shares: draft?.remainingShares ?? NaN, price: NaN, fees: 0 }])}><Plus size={13}/> Sale</button>
+          <button type="button" onClick={addSale}><Plus size={13}/> Sale</button>
           <button type="button" onClick={() => setEvents([...events, { kind: 'split', date: today, numerator: NaN, denominator: NaN }])}><Plus size={13}/> Split</button>
         </div></div>
         {events.map((event, i) => <fieldset key={i} className="assignment-event">
@@ -137,20 +193,22 @@ export default function PortfolioAssignmentManager({ trade, onSave, onClose }: P
           </div>
           <button type="button" className="assignment-link" onClick={() => setEvents(events.filter((_, index) => i !== index))}>Remove {event.kind}</button>
         </fieldset>)}
-        {draft && <section aria-label="Assigned lot economics" className="assignment-economics">
+        </details>
+        {draft && (existing || advancedOpen) && <section aria-label="Assigned lot economics" className="assignment-economics">
           <h3>Lot economics</h3><p>{markStatus}{draft.mark ? ' · ' + new Date(draft.mark.observedAt).toLocaleString(undefined, { timeZoneName: 'short' }) : ''}</p>
           <dl>{[
-            ['Remaining shares', draft.remainingShares.toLocaleString('en-US', { maximumFractionDigits: 8 })],
+            ['Remaining shares', draft.derivedRemainingShares.toLocaleString('en-US', { maximumFractionDigits: 8 })],
             ['Underlying price', formatCurrency(draft.mark?.price)],
             ['Economic basis', formatCurrency(draft.acquiredEconomicBasis)],
             ['Basis / acquired share', formatCurrency(draft.effectiveBasisPerShare, 4)],
             ['Remaining basis', formatCurrency(draft.remainingEconomicBasis)],
+            ['Basis / remaining share', formatCurrency(draft.derivedEffectiveBasisPerShare, 4)],
             ['Market value', formatCurrency(draft.marketValue)],
             ['Realized P&L', formatCurrency(draft.realizedPnl)], ['Unrealized P&L', formatCurrency(draft.unrealizedPnl)],
             ['Combined P&L', formatCurrency(draft.combinedPnl)],
             ['Put duration', date ? assignmentDaysBetween(trade.soldDate, date) + ' days' : '—'],
-            ['Equity duration', date ? assignmentDaysBetween(date, end) + ' days' : '—'],
-            ['Investment duration', assignmentDaysBetween(trade.soldDate, end) + ' days'],
+            ['Equity duration', date && end ? assignmentDaysBetween(date, end) + ' days' : '—'],
+            ['Investment duration', end ? assignmentDaysBetween(trade.soldDate, end) + ' days' : '—'],
           ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
           {draft.sales.map((sale, i) => <p key={i}>{sale.date} · {formatCurrency(sale.netProceeds)} net proceeds · {formatCurrency(sale.realizedPnl)} realized · {sale.investmentHoldingDays} investment days</p>)}
           <p>Price-based strategy returns exclude dividends. Economic basis includes allocated net option premium and acquisition fees. Tax basis can differ.</p>

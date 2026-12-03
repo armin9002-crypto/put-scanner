@@ -6,6 +6,7 @@ import { parseYahooOptionSymbol } from './optionMarketIntegrity.ts';
 import { makePortfolioContractKey, optionContractMatchesExactIdentity } from './portfolioContractIdentity.ts';
 import { assessAssignmentMark, deriveAssignedLotEconomics } from './portfolioAssignment.ts';
 import { usMarketDateIso } from './portfolioEntryDelta.ts';
+import type { AssignmentBasisVerdict } from './assignmentBasisVerification.ts';
 import type { PortfolioMarketData, PortfolioTrade } from './portfolioStorage.ts';
 import type { OptionContract, OptionsChainData, OptionIntegrityReasonCode } from './types.ts';
 
@@ -111,26 +112,40 @@ export function hasRefreshableAssignedShares(trade: PortfolioTrade): boolean {
  */
 export function applyTransientAssignedShareMark(
   trade: PortfolioTrade,
-  update: { price?: number | null; observedAt: string; basisDate: string; stale: boolean; attemptedAt?: string },
+  update: { price?: number | null; observedAt: string; basisDate: string; stale: boolean; attemptedAt?: string; basisVerdict?: AssignmentBasisVerdict },
 ): PortfolioTrade {
   const attemptedAt = update.attemptedAt ?? update.observedAt;
   const timestamp = Date.parse(update.observedAt);
-  const candidate = typeof update.price === 'number' && timestamp <= Date.parse(attemptedAt)
-    ? { price: update.price, observedAt: update.observedAt, basisDate: update.basisDate, stale: update.stale }
+  const verdict = update.basisVerdict;
+  const verified = verdict?.status === 'compatible_no_actions' || verdict?.status === 'compatible_adjusted';
+  // A diagnostic quote outside the confirmed interval is never valued without proof.
+  const candidate = typeof update.price === 'number' && timestamp <= Date.parse(attemptedAt) && (!verdict || update.basisDate <= (trade.assignment?.basisConfirmedThrough ?? '') || verified)
+    ? {
+      price: update.price, observedAt: update.observedAt, basisDate: update.basisDate, stale: update.stale,
+      ...(verified ? { basisVerifiedThrough: verdict.verifiedThrough, basisShareMultiplier: verdict.shareMultiplier,
+        basisAnchor: trade.assignment?.basisConfirmedThrough, basisRevision: trade.updatedAt, basisTicker: trade.ticker,
+        ...(verdict.status === 'compatible_adjusted' ? { derivedSplits: verdict.derivedSplits } : {}) } : {}),
+    }
     : null;
   const prior = trade.latestMarketData?.assignmentMark;
   const marketDate = usMarketDateIso(attemptedAt);
-  const coverage = trade.assignment && assessAssignmentMark(candidate, trade.assignment, trade.expiration, marketDate);
-  const priorCoverage = trade.assignment && assessAssignmentMark(prior ?? null, trade.assignment, trade.expiration, marketDate);
+  const coverage = trade.assignment && assessAssignmentMark(candidate, trade.assignment, trade.expiration, marketDate, trade);
+  const priorCoverage = trade.assignment && assessAssignmentMark(prior ?? null, trade.assignment, trade.expiration, marketDate, trade);
   const usable = coverage === 'available' || (coverage === 'uncovered' && priorCoverage !== 'available');
   const newerOrMoreCompatible = !prior || timestamp >= Date.parse(prior.observedAt) || (coverage === 'available' && priorCoverage !== 'available');
+  const basisIssue = verdict?.status === 'unavailable'
+    ? verdict.reason === 'recorded_split_conflict' || verdict.reason === 'provider_history_changed' ? 'split_conflict'
+      : verdict.reason === 'fractional_or_order_ambiguity' ? 'fractional_shares' : trade.latestMarketData?.assignmentBasisIssue
+    : undefined;
+  const priorPredatesIssue = prior != null && verdict?.status === 'unavailable'
+    && verdict.incompatibleFrom != null && prior.basisDate < verdict.incompatibleFrom;
   const assignmentMark = usable && candidate && newerOrMoreCompatible
     ? candidate
-    : prior
+    : prior && (!basisIssue || priorPredatesIssue)
       ? { ...prior, stale: true }
       : undefined;
   return applyTransientPortfolioMarketData(trade, {
-    ...(assignmentMark ? { assignmentMark } : {}),
+    assignmentMark, assignmentBasisIssue: basisIssue,
     latestRefreshAttemptAt: attemptedAt,
   });
 }

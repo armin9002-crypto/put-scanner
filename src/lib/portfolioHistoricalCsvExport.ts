@@ -266,7 +266,7 @@ function assignmentCells(trade: PortfolioTrade): PortfolioHistoricalCsvCell[] {
     details ? trade.resolvedDate : null, details ? trade.realizedPnl : null,
     assignmentHoldingOutcome(trade), details?.date, details?.acquiredShares, details?.grossCost,
     details?.acquisitionFees, economics?.acquiredEconomicBasis, economics?.effectiveBasisPerShare,
-    details?.basisConfirmedThrough, economics?.remainingShares, economics?.remainingEconomicBasis,
+    details?.basisConfirmedThrough, economics?.derivedRemainingShares, economics?.remainingEconomicBasis,
     mark?.price, mark?.observedAt, mark?.basisDate,
     economics && economics.remainingShares > 0 ? (mark ? (mark.stale ? 'stale' : 'current') : economics.markCoverage) : null,
     economics?.marketValue, economics?.unrealizedPnl, economics?.combinedPnl,

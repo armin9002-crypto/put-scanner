@@ -7,6 +7,8 @@ import { SCREENER_TICKERS } from '../shared/screenerUniverse.js';
 import { resolveScreenerExpirationDataset, SCREENER_EXPIRATION_EVIDENCE_CACHE_KEY } from '../api/_lib/screenerExpirationEvidence.js';
 
 const now = Date.parse('2026-09-14T17:00:00Z');
+// The synthetic expiration and freshness fixtures share this market session.
+test.beforeEach(t => t.mock.timers.enable({ apis: ['Date'], now }));
 const future = Date.parse('2026-10-16T00:00:00Z') / 1000;
 const past = Date.parse('2026-09-11T00:00:00Z') / 1000;
 const hour = 3600000;

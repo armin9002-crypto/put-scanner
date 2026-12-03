@@ -8,7 +8,8 @@ import { getOptionLastTradeFreshness } from '../src/lib/optionLastTradeFreshness
 import { persistShowNominalYield, readShowNominalYield, SHOW_NOMINAL_YIELD_KEY } from '../src/lib/optionTablePreferences.ts';
 import { OPTION_QUOTE_DISPLAY_ORDER, OPTION_QUOTE_TABLE_DISPLAY_ORDER, OPTION_YIELD_DISPLAY_ORDER, orderedOptionQuoteEntries } from '../src/lib/optionQuoteDisplay.ts';
 
-test('option last-trade dates use compact US dates with a safe fallback', () => {
+test('option last-trade dates use compact US dates with a safe fallback', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-09-14T17:00:00Z') });
   assert.equal(formatOptionLastTradeDate(Date.parse('2026-08-14T15:45:00Z')), '08/14/26');
   assert.equal(formatOptionLastTradeDate(Date.parse('2026-08-15T01:30:00Z')), '08/14/26', 'Last Trade date follows the New York transaction session');
   assert.equal(formatOptionLastTradeDate(null), '—');

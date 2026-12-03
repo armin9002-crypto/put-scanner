@@ -542,7 +542,8 @@ function finalCalendarDay(year: number, monthIndex: number): number {
 
 const MONTH_LABEL_FORMATTER = new Intl.DateTimeFormat('en-US', { month: 'short', timeZone: 'UTC' });
 
-function expirationPeriodIdentity(expiration: string, period: RealizedPnlPeriod) {
+/** Shared calendar-period identity for History charts; callers supply their cohort date. */
+export function historyPeriodIdentity(expiration: string, period: RealizedPnlPeriod) {
   const year = Number(expiration.slice(0, 4));
   const monthIndex = Number(expiration.slice(5, 7)) - 1;
   if (period === 'year') return {
@@ -576,13 +577,13 @@ function expirationPeriodIdentity(expiration: string, period: RealizedPnlPeriod)
 export function buildExpirationPeriodRealizedPnl(
   trades: readonly PortfolioTrade[], period: RealizedPnlPeriod,
 ): ExpirationPeriodRealizedPnl[] {
-  const buckets = new Map<string, { identity: ReturnType<typeof expirationPeriodIdentity>;
+  const buckets = new Map<string, { identity: ReturnType<typeof historyPeriodIdentity>;
     tradeCount: number; premium: number; pnl: number; optionPnl: number; optionPremium: number }>();
   for (const trade of trades) {
     if (!isIsoDate(trade.expiration) || (trade.assignment && !trade.assignment.events.some(event => event.kind === 'sale'))) continue;
     const pnl = historyRealizedPnl(trade);
     if (pnl == null) continue;
-    const identity = expirationPeriodIdentity(trade.expiration, period);
+    const identity = historyPeriodIdentity(trade.expiration, period);
     const bucket = buckets.get(identity.periodKey) ?? { identity, tradeCount: 0, premium: 0, pnl: 0, optionPnl: 0, optionPremium: 0 };
     const premium = historyPremium(trade) ?? 0;
     bucket.tradeCount++;
