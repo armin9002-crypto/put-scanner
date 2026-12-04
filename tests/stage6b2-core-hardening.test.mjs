@@ -229,7 +229,7 @@ test('page state guards expose retryable failures, supersession, canonical drawe
   assert.match(refreshSource, /hasRefreshableAssignedShares/);
   assert.match(refreshSource, /markAssignedShares/);
   assert.match(portfolio, /priceObservedAt/);
-  assert.match(portfolio, /networkTickers/);
+  assert.match(portfolio, /byTicker\[ticker\]/);
   assert.match(refreshSource, /requestItems\.length > 0/);
   assert.match(watchlist, /AY Bid/);
   assert.match(screener, /AY Bid/);

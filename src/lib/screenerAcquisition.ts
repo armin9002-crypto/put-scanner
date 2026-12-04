@@ -5,7 +5,7 @@ import {
   SCREENER_TICKERS,
   type ScreenerChunk,
 } from '../../shared/screenerUniverse.js';
-import { requestMarketData, peekMarketData, type MarketDataRequestMeta } from './marketDataRequest.ts';
+import { isHttpCachedResponse, requestMarketData, peekMarketData, revalidationTransport, type MarketDataRequestMeta, type RefreshMode } from './marketDataRequest.ts';
 import { primeOptionsMarketDataCache } from './optionChainCache.ts';
 import { canonicalOptionChainKey } from './optionChainRequests.ts';
 import {
@@ -160,7 +160,7 @@ export interface ScreenerScanResult {
   completedBatches: number;
   failedBatchIds: number[];
   retainedBatchIds?: number[];
-  batchProvenance?: Array<{ batchId: number; source: MarketDataRequestMeta['source']; fetchedAt: number; staleFallbackUsed: boolean }>;
+  batchProvenance?: Array<{ batchId: number; source: MarketDataRequestMeta['source']; fetchedAt: number; staleFallbackUsed: boolean; httpCacheHit?: boolean; freshness?: MarketDataRequestMeta['freshness'] }>;
   incompleteTickers?: string[];
   coverage?: ScreenerCoverage;
   expirationPlansByTicker: Map<string, {
@@ -236,6 +236,7 @@ function isBatchPayload(value: ScreenerBatchPayload): boolean {
   return value != null
     && value.datasetVersion === SCREENER_DATASET_VERSION
     && Number.isInteger(value.chunkId)
+    && Number.isFinite(value.fetchedAt)
     && typeof value.complete === 'boolean'
     && value.tickers != null
     && typeof value.tickers === 'object'
@@ -272,11 +273,18 @@ export async function fetchScreenerBatch(plan: ScreenerBatchPlan, options: { sig
     storage: 'none' as const,
   };
   const cached = peekMarketData<ScreenerBatchPayload>(requestOptions);
+  const mode: RefreshMode = options.forceRefresh || (cached && !cached.data.complete) ? 'revalidate' : 'cache-first';
+  let httpCacheHit = false;
   const result = await requestMarketData<ScreenerBatchPayload>({
     ...requestOptions,
     source: 'Screener:batch',
     endpoint: 'screener-batch',
-    mode: options.forceRefresh || (cached && !cached.data.complete) ? 'revalidate' : 'cache-first',
+    mode,
+    // A user retry must not join a cache-first transport: it needs its own
+    // browser/CDN-bypassing request. Compatible retries still dedupe together.
+    inFlightKey: `${plan.cacheKey}:${mode}`,
+    getFetchedAt: payload => payload.fetchedAt,
+    getHttpCacheHit: () => httpCacheHit,
     priority: 'bulk_manual',
     allowStaleOnError: true,
     timeoutMs: 58_000,
@@ -289,23 +297,35 @@ export async function fetchScreenerBatch(plan: ScreenerBatchPlan, options: { sig
         query.set('minDte', String(plan.recommendationUniverse.minimumDte));
         query.set('maxDte', String(plan.recommendationUniverse.maximumDte));
       }
-      const response = await fetchObservedMarketData('screener-batch', `/api/screener-batch?${query}`, { signal }, 'Screener:batch');
+      const transport = revalidationTransport(`/api/screener-batch?${query}`, mode);
+      const response = await fetchObservedMarketData('screener-batch', transport.url, { ...transport, signal }, 'Screener:batch');
       if (!response.ok) throw responseError(response, `Screener batch ${plan.chunkId + 1} failed (${response.status})`);
-      return response.json() as Promise<ScreenerBatchPayload>;
+      httpCacheHit = isHttpCachedResponse(response);
+      const payload = await response.json() as ScreenerBatchPayload;
+      if (Date.now() - payload?.fetchedAt > BATCH_HARD_TTL_MS) {
+        throw Object.assign(new Error('The Screener batch is past its reuse limit.'), { providerFailure: false });
+      }
+      return payload;
     },
   });
-  return { payload: result.data, meta: result.meta };
+  const meta = mode !== 'cache-first' && result.meta.httpCacheHit
+    ? { ...result.meta, freshness: 'stale' as const, staleFallbackUsed: true }
+    : result.meta;
+  return { payload: result.data, meta };
 }
 
 function sourceFromMeta(meta: MarketDataRequestMeta): OptionChainSource {
+  if (meta.staleFallbackUsed) return 'stale';
+  if (meta.httpCacheHit) return 'cache';
   if (meta.source === 'network') return 'network';
-  if (meta.source === 'stale-fallback') return 'stale';
   return 'cache';
 }
 
-function normalizeBatchChain(raw: unknown, ticker: string, date: number | undefined, meta: MarketDataRequestMeta): OptionsChainData {
+function normalizeBatchChain(raw: unknown, ticker: string, date: number | undefined, meta: MarketDataRequestMeta, fetchedAt: number): OptionsChainData {
   return normalizeOptionChainData(raw, ticker, date, `screener:${ticker}:${date ?? 'initial'}`, sourceFromMeta(meta), null, {
-    observedAt: meta.fetchedAt,
+    // The payload is the only durable record of when this dataset was acquired.
+    // A browser/CDN response may be delivered later without becoming fresher data.
+    observedAt: fetchedAt,
     cachedAt: meta.cachedAt,
     freshness: meta.freshness,
     staleFallbackUsed: meta.staleFallbackUsed,
@@ -326,6 +346,40 @@ function acquiredContractCount(chainsByKey: Map<string, OptionsChainData>): numb
     });
   });
   return contracts.size;
+}
+
+function chainFetchedAt(chain: OptionsChainData): number {
+  const fetchedAt = chain.chainMeta?.fetchedAt;
+  return typeof fetchedAt === 'number' && Number.isFinite(fetchedAt) ? fetchedAt : 0;
+}
+
+/** A late retained retry must never replace newer Screener evidence. */
+function mergeNewestScreenerChains(
+  previous: Map<string, OptionsChainData>,
+  retried: Map<string, OptionsChainData>,
+): { merged: Map<string, OptionsChainData>; acceptedRetryTickers: Set<string> } {
+  const merged = new Map(previous);
+  const acceptedRetryTickers = new Set<string>();
+  retried.forEach((chain, key) => {
+    const existing = merged.get(key);
+    if (!existing || chainFetchedAt(chain) >= chainFetchedAt(existing)) {
+      merged.set(key, chain);
+      acceptedRetryTickers.add(chain.chainMeta?.ticker ?? key.split(':')[0]);
+    }
+  });
+  return { merged, acceptedRetryTickers };
+}
+
+function mergeNewestBatchProvenance(
+  previous: NonNullable<ScreenerScanResult['batchProvenance']>,
+  retried: NonNullable<ScreenerScanResult['batchProvenance']>,
+): NonNullable<ScreenerScanResult['batchProvenance']> {
+  const byBatch = new Map(previous.map(item => [item.batchId, item]));
+  retried.forEach(item => {
+    const existing = byBatch.get(item.batchId);
+    if (!existing || item.fetchedAt >= existing.fetchedAt) byBatch.set(item.batchId, item);
+  });
+  return [...byBatch.values()].sort((a, b) => a.batchId - b.batchId);
 }
 
 function fallbackCoverage(result: ScreenerScanResult): ScreenerCoverage {
@@ -406,7 +460,7 @@ export async function runScreenerBatchScan(options: {
     const normalizedPayloadTickers = new Set(Object.keys(payload.tickers).map(ticker => ticker.trim().toUpperCase()));
     const relevantErrors = payload.errors.filter(error => error.ticker == null || selected.has(error.ticker.trim().toUpperCase()));
     const missingSelectedTickers = plan.selectedTickers.filter(ticker => !normalizedPayloadTickers.has(ticker));
-    const batchIncomplete = !payload.complete || relevantErrors.length > 0 || meta.staleFallbackUsed;
+    const batchIncomplete = !payload.complete || missingSelectedTickers.length > 0 || relevantErrors.length > 0 || meta.staleFallbackUsed;
     if (batchIncomplete) {
       failedBatchIds.add(plan.chunkId);
       if (meta.staleFallbackUsed) plan.selectedTickers.forEach(ticker => incompleteTickers.add(ticker));
@@ -421,7 +475,7 @@ export async function runScreenerBatchScan(options: {
       successfulBatchIds.add(plan.chunkId);
     }
     if (meta.staleFallbackUsed) retainedBatchIds.add(plan.chunkId);
-    batchProvenance?.push({ batchId: plan.chunkId, source: meta.source, fetchedAt: meta.fetchedAt, staleFallbackUsed: meta.staleFallbackUsed });
+    batchProvenance?.push({ batchId: plan.chunkId, source: meta.source, fetchedAt: meta.fetchedAt, staleFallbackUsed: meta.staleFallbackUsed, httpCacheHit: meta.httpCacheHit, freshness: meta.freshness });
     recordScreenerScanBatch(options.scanId, {
       networkCall: meta.networkCall,
       plannedOptionChains: payload.diagnostics.plannedOptionChains,
@@ -441,7 +495,7 @@ export async function runScreenerBatchScan(options: {
     Object.values(payload.tickers).forEach(tickerPayload => {
       const ticker = tickerPayload.ticker.trim().toUpperCase();
       if (!selected.has(ticker)) return;
-      const initial = normalizeBatchChain(tickerPayload.initial, ticker, undefined, meta);
+      const initial = normalizeBatchChain(tickerPayload.initial, ticker, undefined, meta, payload.fetchedAt);
       if ((!initial.puts.length && !initial.chainMeta?.providerConfirmedEmpty)
         || initial.chainMeta?.returnedExpiration !== tickerPayload.initialExpiration) {
         rejectChainIdentity(ticker);
@@ -468,7 +522,7 @@ export async function runScreenerBatchScan(options: {
       Object.entries(tickerPayload.additionalChains).forEach(([rawDate, rawChain]) => {
         const date = Number(rawDate);
         if (!Number.isInteger(date) || date <= 0) return;
-        const chain = normalizeBatchChain(rawChain, ticker, date, meta);
+        const chain = normalizeBatchChain(rawChain, ticker, date, meta, payload.fetchedAt);
         if (!chain.puts.length || chain.chainMeta?.expirationEvidence !== 'match') {
           rejectChainIdentity(ticker);
           return;
@@ -533,21 +587,27 @@ export async function retryFailedScreenerBatches(options: {
     onProgress: options.onProgress,
   });
   const previousCoverage = options.previous.coverage ?? fallbackCoverage(options.previous);
-  const mergedInitialResults = new Map([...options.previous.initialResults, ...retried.initialResults]);
-  const mergedChainsByKey = new Map([...options.previous.chainsByKey, ...retried.chainsByKey]);
+  const initialMerge = mergeNewestScreenerChains(options.previous.initialResults, retried.initialResults);
+  const chainMerge = mergeNewestScreenerChains(options.previous.chainsByKey, retried.chainsByKey);
+  const mergedInitialResults = initialMerge.merged;
+  const mergedChainsByKey = chainMerge.merged;
+  const acceptedRetryTickers = new Set([...initialMerge.acceptedRetryTickers, ...chainMerge.acceptedRetryTickers]);
   const incompleteTickers = new Set(options.previous.incompleteTickers ?? []);
   retryTickers.forEach(ticker => incompleteTickers.delete(ticker));
   (retried.incompleteTickers ?? []).forEach(ticker => incompleteTickers.add(ticker));
   return {
     initialResults: mergedInitialResults,
     chainsByKey: mergedChainsByKey,
-    ivVsRealizedRangeByTicker: new Map([...options.previous.ivVsRealizedRangeByTicker, ...retried.ivVsRealizedRangeByTicker]),
+    ivVsRealizedRangeByTicker: new Map([
+      ...options.previous.ivVsRealizedRangeByTicker,
+      ...[...retried.ivVsRealizedRangeByTicker].filter(([ticker]) => acceptedRetryTickers.has(ticker)),
+    ]),
     errors: [...options.previous.errors.filter(error => !failed.has(error.batchId)), ...retried.errors],
     plannedBatches: options.previous.plannedBatches,
     completedBatches: Math.max(0, options.previous.plannedBatches - retried.failedBatchIds.length),
     failedBatchIds: retried.failedBatchIds,
     retainedBatchIds: retried.retainedBatchIds,
-    batchProvenance: [...(options.previous.batchProvenance ?? []).filter(item => !failed.has(item.batchId)), ...(retried.batchProvenance ?? [])],
+    batchProvenance: mergeNewestBatchProvenance(options.previous.batchProvenance ?? [], retried.batchProvenance ?? []),
     incompleteTickers: [...incompleteTickers].sort(),
     coverage: {
       plannedBatches: previousCoverage.plannedBatches,
@@ -560,7 +620,10 @@ export async function retryFailedScreenerBatches(options: {
       acquiredChains: mergedChainsByKey.size,
       acquiredContracts: acquiredContractCount(mergedChainsByKey),
     },
-    expirationPlansByTicker: new Map([...options.previous.expirationPlansByTicker, ...retried.expirationPlansByTicker]),
+    expirationPlansByTicker: new Map([
+      ...options.previous.expirationPlansByTicker,
+      ...[...retried.expirationPlansByTicker].filter(([ticker]) => acceptedRetryTickers.has(ticker)),
+    ]),
   };
 }
 

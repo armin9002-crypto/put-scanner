@@ -49,6 +49,7 @@ export function mergeWatchlistRefreshItem(
   optData: OptionsChainData | null,
   currentPrice: number | null,
   failed: boolean,
+  priceRetained = false,
 ): WatchlistItem {
   const rawDte = calculateDte(item.expiry);
   const dte = isFiniteNumber(rawDte) ? Math.max(0, rawDte) : null;
@@ -72,7 +73,10 @@ export function mergeWatchlistRefreshItem(
   }
 
   const put = findExactWatchlistPut(item, optData);
-  const underlyingPrice = sanitizePositive(currentPrice) ?? sanitizePositive(optData.currentPrice);
+  const batchPrice = sanitizePositive(currentPrice);
+  // A retained batch quote must not displace a current exact-chain underlying.
+  // Keep the retained value only when the chain has no usable underlying price.
+  const underlyingPrice = (priceRetained ? null : batchPrice) ?? sanitizePositive(optData.currentPrice) ?? batchPrice;
 
   if (!put) {
     return {

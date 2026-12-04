@@ -63,6 +63,8 @@ import AnalyzeTickerForm from '../components/AnalyzeTickerForm';
 import { PageHeader, SectionHeader } from '../components/ui/PageHeader';
 import { acquireScannerMarketContext, summarizeScannerMarketContext, type ScannerMarketContext } from '../lib/scannerMarketContext';
 
+import type { BatchPriceEvidence } from '../lib/batchPrices';
+
 const SCANNER_PRICE_TICKERS = ETF_LIST.map(etf => etf.ticker);
 
 const SORT_OPTIONS: Array<{ value: ScannerSort; label: string }> = [
@@ -253,6 +255,7 @@ export default function HomePage() {
   const [pricesError, setPricesError] = useState<string | null>(null);
   const [pricesUpdatedAt, setPricesUpdatedAt] = useState<number | null>(null);
   const [pricesFreshness, setPricesFreshness] = useState<DataFreshnessStatus>('updating');
+  const [priceStatuses, setPriceStatuses] = useState<Record<string, BatchPriceEvidence>>({});
   const [fundAssets, setFundAssets] = useState<FundAssetsData>({});
   const priceRequestGenerationRef = useRef(0);
   const priceAbortRef = useRef<AbortController | null>(null);
@@ -287,20 +290,14 @@ export default function HomePage() {
       });
       const response = await Promise.race([fetchPromise, timeoutPromise]);
       if (requestGeneration !== priceRequestGenerationRef.current) return;
-      if (!response) throw new Error('Price data unavailable');
-      const data = response.data as BatchPriceData;
-
-      if (!data || Object.keys(data).length === 0) {
-        setPricesError('Price data unavailable');
-      } else {
-        const validCount = Object.values(data).filter(value => value?.price != null && value.price > 0).length;
-        if (validCount < 10) {
-          setPricesError('Partial data received — some prices unavailable');
-        }
-        setPrices(data);
-        setPricesUpdatedAt(response.fetchedAt);
-        setPricesFreshness(response.staleFallbackUsed ? 'failed' : response.cacheSource === 'network' ? 'fresh' : response.freshness === 'stale' ? 'stale' : 'cached');
-        if (response.staleFallbackUsed) setPricesError('Refresh failed - showing cached prices');
+      const { data, byTicker, missingTickers, retainedTickers } = response;
+      setPrices(data);
+      setPriceStatuses(byTicker);
+      setPricesUpdatedAt(response.fetchedAt || null);
+      setPricesFreshness(response.freshness === 'expired' ? 'failed' : response.freshness === 'stale' ? 'stale' : response.cacheSource === 'network' ? 'fresh' : 'cached');
+      if (missingTickers.length || retainedTickers.length) {
+        const details = [missingTickers.length ? `${missingTickers.length} unavailable` : null, retainedTickers.length ? `${retainedTickers.length} retained` : null].filter(Boolean).join(' ? ');
+        setPricesError(response.freshness === 'expired' ? 'Prices unavailable' : `Partial prices ? ${details}`);
       }
     } catch (err: unknown) {
       if (requestGeneration !== priceRequestGenerationRef.current) return;
@@ -781,7 +778,8 @@ export default function HomePage() {
               etf={etf}
               to={buildScannerOptionsPath(etf.ticker, expFilter)}
               navigationState={createOptionsNavigationState('scanner', { path: serializedScannerState ? `/?${serializedScannerState}` : '/' })}
-              priceData={prices[etf.ticker] ?? null}
+              priceData={priceStatuses[etf.ticker]?.source === 'unavailable' ? null : prices[etf.ticker] ?? null}
+              priceStatus={priceStatuses[etf.ticker] ?? null}
             />
           ))}
         </div>
@@ -892,7 +890,7 @@ export default function HomePage() {
         </section>
 
         <section aria-label="ETF opportunities">
-          <SectionHeader title="ETF opportunities" actions={<div className="scanner-results-meta"><DataFreshness updatedAt={pricesUpdatedAt} status={pricesFreshness} label="Scanner prices" />{pricesError && <span className="scanner-status-line__error">{pricesError}</span>}{expirationScope && <span className="scanner-expiration-coverage">{expirationScope.confirmed} confirmed · {expirationScope.unverified} temporarily unverified{expirationState.coverage !== 'complete' ? ' · incomplete' : ''}{expirationObservation ? ` · ${expirationObservation}` : ''}</span>}<ScannerResultCount count={filtered.length} /></div>} />
+          <SectionHeader title="ETF opportunities" actions={<div className="scanner-results-meta"><DataFreshness updatedAt={pricesUpdatedAt} status={pricesFreshness} label="Scanner prices" timestampLabel="Acquired" />{pricesError && <span className="scanner-status-line__error">{pricesError}</span>}{expirationScope && <span className="scanner-expiration-coverage">{expirationScope.confirmed} confirmed · {expirationScope.unverified} temporarily unverified{expirationState.coverage !== 'complete' ? ' · incomplete' : ''}{expirationObservation ? ` · ${expirationObservation}` : ''}</span>}<ScannerResultCount count={filtered.length} /></div>} />
           {expirationDatesLoading && filtered.length === 0 && <div className="scanner-incomplete-availability" role="status"><Loader2 className="inline h-3 w-3 animate-spin" /> Checking option availability...</div>}
           <div className="scanner-results-grid">
           {filtered.map(etf => (
@@ -902,6 +900,7 @@ export default function HomePage() {
               to={buildScannerOptionsPath(etf.ticker, expFilter)}
               navigationState={createOptionsNavigationState('scanner', { path: serializedScannerState ? `/?${serializedScannerState}` : '/' })}
               priceData={prices[etf.ticker] ?? null}
+              priceStatus={priceStatuses[etf.ticker] ?? null}
               optionSnapshot={optionSnapshots[etf.ticker] ?? null}
               optionDiagnostic={snapshotDiagnostics[etf.ticker] ?? null}
               isEvidenceOpen={activeEvidence?.ticker === etf.ticker}

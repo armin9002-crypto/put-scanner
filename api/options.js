@@ -35,6 +35,7 @@ export default async function handler(req, res) {
     });
     const inspection = inspectYahooOptionData(data, ticker, date);
     if (inspection.status === 'incomplete') {
+      res.setHeader('X-PutScanner-Failure-Scope', 'ticker');
       const error = new Error(`Yahoo returned an incomplete option chain for ${ticker}`);
       error.status = 502;
       throw error;
@@ -46,6 +47,7 @@ export default async function handler(req, res) {
           ? 'public, s-maxage=600, stale-while-revalidate=1800'
           : 'public, s-maxage=300, stale-while-revalidate=900';
     res.setHeader('Cache-Control', cacheControl);
+    res.setHeader('X-PutScanner-Fetched-At', String(Date.now()));
     res.setHeader('X-PutScanner-Cache-Strategy', cacheControl);
     return res.status(200).json(data);
   } catch(e) {

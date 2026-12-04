@@ -90,6 +90,22 @@ function batchPayload(plan, overrides = {}) {
   };
 }
 
+test('a nominally complete batch cannot hide an omitted requested ticker', async () => {
+  const selectedTickers = SCREENER_CHUNKS[0].tickers.slice(0, 2);
+  const omitted = selectedTickers[1];
+  const result = await runScreenerBatchScan({
+    scanId: 'missing-ticker', selectedTickers, expFilter: 'all',
+    fetchBatch: async plan => {
+      const payload = batchPayload(plan);
+      delete payload.tickers[omitted];
+      return { payload, meta: { ...networkMeta, fetchedAt: payload.fetchedAt } };
+    },
+  });
+  assert.deepEqual(result.failedBatchIds, [0]);
+  assert.deepEqual(result.incompleteTickers, [omitted]);
+  assert.equal(result.initialResults.has(omitted), false);
+});
+
 const networkMeta = {
   freshness: 'fresh', source: 'network', fetchedAt: Date.now(), networkCall: true,
   deduped: false, staleFallbackUsed: false,
@@ -382,6 +398,43 @@ test('batch acquisition dedupes in-flight and warm requests while partial data r
   }
 });
 
+test('explicit Screener refresh bypasses browser/CDN caches and preserves the dataset acquisition time', async () => {
+  const previousFetch = globalThis.fetch;
+  const plan = planScreenerBatches(['YINN'], `date_${EXPIRATION_TWO + 172_800}`)[0];
+  const acquiredAt = Date.now() - 42_000;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), cache: init?.cache });
+    return Response.json(batchPayload(plan, { fetchedAt: acquiredAt }));
+  };
+  try {
+    const refreshed = await fetchScreenerBatch(plan, { forceRefresh: true });
+    const request = new URL(calls[0].url, 'http://localhost');
+    assert.equal(request.searchParams.get('revalidate'), '1');
+    assert.ok(request.searchParams.get('_'));
+    assert.equal(calls[0].cache, 'no-store');
+    assert.equal(refreshed.meta.fetchedAt, acquiredAt);
+
+    const scan = await runScreenerBatchScan({
+      scanId: 'payload-acquisition-time',
+      selectedTickers: ['YINN'],
+      expFilter: `date_${EXPIRATION_TWO + 172_800}`,
+      fetchBatch: async () => refreshed,
+    });
+    assert.equal(scan.initialResults.get('YINN').chainMeta.fetchedAt, acquiredAt);
+    assert.equal(scan.batchProvenance[0].fetchedAt, acquiredAt);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test('Screener batch endpoint disables shared caching for an explicit revalidation', async () => {
+  const source = await readFile(new URL('../api/screener-batch.js', import.meta.url), 'utf8');
+  assert.match(source, /revalidationRequested/);
+  assert.match(source, /revalidationRequested \|\| !dataset\.complete/);
+  assert.match(source, /private, no-store/);
+});
+
 test('one failed batch preserves successful batches and retry reconstruction has no duplicate rows', async () => {
   const selected = SCREENER_TICKERS.slice(0, 6);
   const first = await runScreenerBatchScan({
@@ -657,6 +710,35 @@ test('partial coverage is explicit and an all-failed retry retains the prior dat
   const rebuilt = buildScreenerRows(retried, 'all', { asOf: '2027-01-12T12:00:00Z' });
   assert.equal(new Set(rebuilt.rows.map(row => `${row.ticker}|${row.expDate}|${row.strike}`)).size, rebuilt.rows.length);
   assert.ok(rebuilt.rows.length > 0);
+});
+
+test('a late Screener retry retains newer partial chain evidence and its provenance', async () => {
+  const selected = SCREENER_TICKERS.slice(0, 3);
+  const plan = planScreenerBatches(selected, 'all')[0];
+  const newerAcquiredAt = Date.now();
+  const olderAcquiredAt = newerAcquiredAt - 60_000;
+  const previous = await runScreenerBatchScan({
+    scanId: 'retained-newer-chain',
+    selectedTickers: selected,
+    expFilter: 'all',
+    fetchBatch: async () => ({
+      payload: batchPayload(plan, { fetchedAt: newerAcquiredAt, complete: false, errors: [{ ticker: 'AGQ', message: 'partial fixture' }] }),
+      meta: { ...networkMeta, fetchedAt: newerAcquiredAt },
+    }),
+  });
+  const retried = await retryFailedScreenerBatches({
+    scanId: 'retained-newer-chain-retry',
+    selectedTickers: selected,
+    expFilter: 'all',
+    failedBatchIds: previous.failedBatchIds,
+    previous,
+    fetchBatch: async () => ({
+      payload: batchPayload(plan, { fetchedAt: olderAcquiredAt }),
+      meta: { ...networkMeta, fetchedAt: olderAcquiredAt, httpCacheHit: true },
+    }),
+  });
+  assert.equal(retried.initialResults.get('AGQ').chainMeta.fetchedAt, newerAcquiredAt);
+  assert.equal(retried.batchProvenance[0].fetchedAt, newerAcquiredAt);
 });
 
 test('Screener UI exposes coverage, provenance, accessible sort state, and retry-safe wording', async () => {

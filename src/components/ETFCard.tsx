@@ -26,6 +26,7 @@ interface ETFCardProps {
     fiftyTwoWeekHighPct: number | null;
     posIn52wRange: number | null;
   } | null;
+  priceStatus?: { freshness: 'fresh' | 'stale' | 'expired'; source: string; retained: boolean } | null;
   optionSnapshot?: ScannerOptionSnapshot | null;
   optionDiagnostic?: ScannerSnapshotDiagnostic | null;
   isEvidenceOpen?: boolean;
@@ -129,6 +130,7 @@ export default function ETFCard({
   to,
   navigationState,
   priceData,
+  priceStatus,
   optionSnapshot,
   isEvidenceOpen = false,
   onEvidenceOpen,
@@ -137,7 +139,9 @@ export default function ETFCard({
   priceError,
   onRetry,
 }: ETFCardProps) {
-  const hasValidPrice = priceData && priceData.price != null && priceData.price > 0;
+  const priceUnavailable = priceStatus?.source === 'unavailable';
+  const priceNote = priceUnavailable ? 'Price unavailable' : priceStatus?.retained ? 'Price retained' : priceStatus?.freshness === 'stale' || priceStatus?.freshness === 'expired' ? 'Price stale' : null;
+  const hasValidPrice = !priceUnavailable && priceData && priceData.price != null && priceData.price > 0;
   const changePositive = hasValidPrice ? (priceData!.changePct ?? 0) >= 0 : true;
   const rangeStyle = hasValidPrice ? rangePositionStyle(priceData!.price!, priceData!.high52w, priceData!.low52w) : null;
   const evidenceId = `scanner-option-snapshot-${etf.ticker}`;
@@ -170,8 +174,9 @@ export default function ETFCard({
                   <>
                     <div className="text-base font-semibold font-mono tabular-nums leading-none" style={{ color: 'var(--text)' }}>${priceData!.price!.toFixed(2)}</div>
                     {priceData!.changePct != null && <div className="mt-0.5 flex items-center justify-end gap-0.5 text-[10px] font-mono tabular-nums leading-none" style={{ color: changePositive ? 'var(--green)' : 'var(--red)' }}>{changePositive ? <TrendingUp className="h-2.5 w-2.5" /> : <TrendingDown className="h-2.5 w-2.5" />}{formatScannerDailyChangePercent(priceData!.changePct)}</div>}
+                    {priceNote && <div className="mt-0.5 text-[9px] leading-none" style={{ color: 'var(--yellow)' }} title={priceNote}>{priceNote}</div>}
                   </>
-                ) : priceError ? (
+                ) : priceError || priceUnavailable ? (
                   <>
                     <PricePlaceholder />
                     {onRetry && <button type="button" onClick={onRetry} className="pointer-events-auto relative z-20 block text-[10px] underline" style={{ color: 'var(--accent-light)' }}>Retry</button>}

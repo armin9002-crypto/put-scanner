@@ -551,6 +551,9 @@ export default function ScreenerPage() {
   // Load data
   const executeLoad = useCallback(async (criteria: ScreenerCriteria) => {
     if (scanInFlightRef.current) return;
+    const scopeKey = screenerDatasetScopeKey(selectedEtfKey(criteria.selectedETFs), criteria.expFilter);
+    const forceRefresh = loadError != null || (lastLoadedCriteria != null && scopeKey === screenerDatasetScopeKey(
+      selectedEtfKey(lastLoadedCriteria.selectedETFs), lastLoadedCriteria.expFilter));
     scanInFlightRef.current = true;
     latestScreenerReturnSnapshot = null;
     const scan = scanGateRef.current.begin();
@@ -581,6 +584,7 @@ export default function ScreenerPage() {
         scanId: scan.id,
         selectedTickers: criteria.selectedETFs.map(etf => etf.ticker),
         expFilter: criteria.expFilter,
+        forceRefresh,
         signal: scan.signal,
         onProgress: (current, total) => {
           if (scan.isCurrent()) setProgress({ current, total });
@@ -605,8 +609,9 @@ export default function ScreenerPage() {
       setCoverage(acquired.coverage ?? emptyScreenerCoverage());
       const provenance = acquired.batchProvenance ?? [];
       if (provenance.length > 0) {
-        setDatasetFreshness(provenance.some(item => item.staleFallbackUsed) ? 'retained-stale' : provenance.some(item => item.source === 'network') ? 'current' : 'cached-current');
-        setDatasetObservedAt(Math.max(...provenance.map(item => item.fetchedAt)));
+        setDatasetFreshness(provenance.some(item => item.staleFallbackUsed || item.freshness === 'stale') ? 'retained-stale'
+          : provenance.every(item => item.source === 'network' && !item.httpCacheHit) ? 'current' : 'cached-current');
+        setDatasetObservedAt(Math.min(...provenance.map(item => item.fetchedAt)));
       } else if (hadPriorDataset) {
         setDatasetFreshness('retained-stale');
       } else {
@@ -632,7 +637,7 @@ export default function ScreenerPage() {
         setLoading(false);
       }
     }
-  }, []);
+  }, [lastLoadedCriteria, loadError]);
 
   const handleRetryFailedResults = useCallback(async () => {
     if (!retryState || scanInFlightRef.current) return;
@@ -664,8 +669,9 @@ export default function ScreenerPage() {
       setCoverage(acquired.coverage ?? emptyScreenerCoverage());
       const provenance = acquired.batchProvenance ?? [];
       if (provenance.length > 0) {
-        setDatasetFreshness(provenance.some(item => item.staleFallbackUsed) ? 'retained-stale' : provenance.some(item => item.source === 'network') ? 'current' : 'cached-current');
-        setDatasetObservedAt(Math.max(...provenance.map(item => item.fetchedAt)));
+        setDatasetFreshness(provenance.some(item => item.staleFallbackUsed || item.freshness === 'stale') ? 'retained-stale'
+          : provenance.every(item => item.source === 'network' && !item.httpCacheHit) ? 'current' : 'cached-current');
+        setDatasetObservedAt(Math.min(...provenance.map(item => item.fetchedAt)));
       } else if (rawRowsRef.current.length > 0) {
         setDatasetFreshness('retained-stale');
       } else {
@@ -890,7 +896,7 @@ export default function ScreenerPage() {
             <button type="button" onClick={() => setMobileFiltersOpen(true)} className="pressable mobile-control-button" aria-haspopup="dialog"><SlidersHorizontal className="h-4 w-4" /> Filters {activeFilterCount}</button>
           </div>
           <button type="button" onClick={() => void handleLoad()} disabled={loading} className="mobile-sheet-action primary mt-3 w-full disabled:opacity-50">{loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}{loading ? progress.total > 0 ? `Scanning ${progress.current}/${progress.total} ETFs` : 'Scanning...' : 'Run Screener'}</button>
-          {loaded && <div className="mt-2 text-[10px]" data-evidence-freshness={datasetFreshness} style={{ color: datasetFreshness === 'retained-stale' ? 'var(--yellow)' : 'var(--text-muted)' }}>{loading ? datasetObservedAt ? `Updating · showing retained data observed ${new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Updating · showing prior dataset' : loadError ? datasetObservedAt ? `Refresh failed · showing retained data observed ${new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Refresh failed · showing prior dataset' : datasetFreshness === 'cached-current' ? `Cached · observed ${datasetObservedAt ? new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '—'}` : `Current · observed ${datasetObservedAt ? new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '—'}`}</div>}
+          {loaded && <div className="mt-2 text-[10px]" data-evidence-freshness={datasetFreshness} style={{ color: datasetFreshness === 'retained-stale' ? 'var(--yellow)' : 'var(--text-muted)' }}>{loading ? datasetObservedAt ? `Updating · showing retained data observed ${new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Updating · showing prior dataset' : loadError ? datasetObservedAt ? `Refresh failed · showing retained data observed ${new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Refresh failed · showing prior dataset' : datasetFreshness === 'retained-stale' ? `Showing retained evidence ? observed ${datasetObservedAt ? new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '?'}` : datasetFreshness === 'cached-current' ? `Cached · observed ${datasetObservedAt ? new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '—'}` : `Current · observed ${datasetObservedAt ? new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '—'}`}</div>}
           {loading && progress.total > 0 && <div className="screener-progress mt-2"><div className="flex items-center justify-between text-[10px]" style={{ color: 'var(--text-muted)' }}><span>Settled ETF acquisition</span><span className="font-mono">{progress.current}/{progress.total}</span></div><div className="mt-1 h-1 overflow-hidden rounded-full" style={{ backgroundColor: 'var(--border)' }}><div role="progressbar" aria-label="Screener ETF acquisition progress" aria-valuemin={0} aria-valuemax={progress.total} aria-valuenow={progress.current} className="h-full rounded-full" style={{ width: `${progressPct}%`, backgroundColor: 'var(--accent)' }} /></div></div>}
           {slowWarning && <p className="mt-2 flex items-center gap-1 text-[11px]" style={{ color: 'var(--yellow)' }}><AlertTriangle className="h-3.5 w-3.5" /> Narrow filters for a faster scan.</p>}
           {scanFailureCount > 0 && <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]" style={{ color: 'var(--yellow)' }}><span className="flex items-center gap-1"><AlertTriangle className="h-3.5 w-3.5" /> {coverage.failedBatches} batch{coverage.failedBatches === 1 ? '' : 'es'} incomplete; loaded rows remain visible.</span>{retryState && !hasStructuralCriteriaChanged && !loading && <button type="button" onClick={() => void handleRetryFailedResults()} className="mobile-sheet-action secondary min-h-9 px-3 py-1"><RefreshCw className="h-3.5 w-3.5" /> Retry failed results</button>}</div>}
@@ -1211,7 +1217,7 @@ export default function ScreenerPage() {
             </div>
           )}
 
-          {loaded && <div className="mt-2 text-[10px]" data-evidence-freshness={datasetFreshness} style={{ color: datasetFreshness === 'retained-stale' ? 'var(--yellow)' : 'var(--text-muted)' }}>{loading ? datasetObservedAt ? `Updating · showing retained data observed ${new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Updating · showing prior dataset' : loadError ? datasetObservedAt ? `Refresh failed · showing retained data observed ${new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Refresh failed · showing prior dataset' : datasetFreshness === 'cached-current' ? `Cached · observed ${datasetObservedAt ? new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '—'}` : `Current · observed ${datasetObservedAt ? new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '—'}`}</div>}
+          {loaded && <div className="mt-2 text-[10px]" data-evidence-freshness={datasetFreshness} style={{ color: datasetFreshness === 'retained-stale' ? 'var(--yellow)' : 'var(--text-muted)' }}>{loading ? datasetObservedAt ? `Updating · showing retained data observed ${new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Updating · showing prior dataset' : loadError ? datasetObservedAt ? `Refresh failed · showing retained data observed ${new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Refresh failed · showing prior dataset' : datasetFreshness === 'retained-stale' ? `Showing retained evidence ? observed ${datasetObservedAt ? new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '?'}` : datasetFreshness === 'cached-current' ? `Cached · observed ${datasetObservedAt ? new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '—'}` : `Current · observed ${datasetObservedAt ? new Date(datasetObservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '—'}`}</div>}
 
           {slowWarning && (
             <div className="flex items-center gap-2 mt-3 text-xs" style={{ color: 'var(--yellow)' }}>

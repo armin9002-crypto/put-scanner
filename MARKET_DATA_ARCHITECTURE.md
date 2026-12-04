@@ -4,7 +4,7 @@
 
 | Data | Client adapter | Server endpoint | Client cache / freshness | Server cache | Refresh and dedupe | Primary callers |
 | --- | --- | --- | --- | --- | --- | --- |
-| Batch prices and 3M performance | `fetchBatchPrices` | `/api/prices` | Shared broker; soft 3m, hard 45m; memory + localStorage | CDN 5m, SWR 15m | `cache-first` normally, `revalidate` for user refresh; in-flight dedupe | Scanner, Watchlist, Portfolio |
+| Batch prices and 3M performance | `fetchBatchPricesResult` | `/api/prices` | Per-ticker broker records in memory + localStorage; soft 3m, hard 45m from original acquisition | Complete results CDN 5m, SWR 15m | Ordinary loads fill missing or expired tickers; explicit refresh bypasses HTTP caches for the requested scope; identical in-flight work dedupes | Scanner, Watchlist, Portfolio |
 | Option chains | `fetchOptions` | `/api/options` | Shared broker; soft 15m, hard 2h; schema v3 | Initial 5m/SWR 15m; dated 10m/SWR 30m; explicit fresh `no-store` | Cache-first, revalidate, or fresh; in-flight dedupe; stale-on-error | ETF page, Scanner manual update, Screener, Watchlist, Portfolio, drawer |
 | Intraday sparkline | `fetchSparkline` | `/api/price` | Shared broker through compatibility adapter; soft 10m, hard 60m | CDN 2m/SWR 5m | Cache-first and deduped | Scanner market strip, Screener |
 | Extended price | `fetchExtendedPrice` | `/api/price` | Shared broker through compatibility adapter; soft 10m, hard 60m | CDN 5m/SWR 15m | Cache-first and deduped | ETF option page |

@@ -31,6 +31,7 @@ export default async function handler(req, res) {
   try {
     const extendedPromise = fetchYahooExtendedPrice(ticker, { includeSparkline: true, onAttempt, signal: observation.signal }).catch(() => null);
     const options = await fetchYahooOptions(ticker, date, { fresh, onAttempt, signal: observation.signal, onRetry: () => observation.noteRetry() });
+    const optionsFetchedAt = Date.now();
     const result = optionResult(options);
     if (!result) {
       const providerError = options?.optionChain?.error;
@@ -43,19 +44,23 @@ export default async function handler(req, res) {
     }
 
     const inspection = inspectYahooOptionData(options, ticker, date);
-    if (inspection.status === 'incomplete') throw new Error(`Yahoo returned an incomplete option chain for ${ticker}`);
+    if (inspection.status === 'incomplete') {
+      res.setHeader('X-PutScanner-Failure-Scope', 'ticker');
+      throw new Error(`Yahoo returned an incomplete option chain for ${ticker}`);
+    }
     const [extendedPrice, volatilityContext] = await Promise.all([
       extendedPromise,
       fetchYahooVolatilityContext(ticker, { optionData: options, onAttempt, signal: observation.signal }).catch(() => null),
     ]);
     const availability = inspection.status;
-    const cacheControl = fresh || availability === 'no_options' ? 'no-store' : 'public, s-maxage=300, stale-while-revalidate=900';
+    const cacheControl = fresh || req.query.revalidate === '1' || availability === 'no_options' ? 'no-store' : 'public, s-maxage=300, stale-while-revalidate=900';
     res.setHeader('Cache-Control', cacheControl);
+    res.setHeader('X-PutScanner-Fetched-At', String(optionsFetchedAt));
     res.setHeader('X-PutScanner-Cache-Strategy', cacheControl);
     res.setHeader('X-PutScanner-Upstream-Requests', String(upstreamAttempts));
     return res.status(200).json({ availability, options, extendedPrice, volatilityContext });
   } catch (error) {
-    const status = error?.status === 404 ? 404 : 503;
+    const status = error?.status >= 400 && error.status < 500 ? error.status : 503;
     const code = status === 404 ? 'INVALID_SYMBOL' : 'PROVIDER_FAILURE';
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-PutScanner-Upstream-Requests', String(upstreamAttempts));

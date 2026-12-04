@@ -1,10 +1,8 @@
 import type { OptionsChainData } from './types';
-import { threeLayerCache, BATCH_PRICE_KEY, SPARKLINE_MEM_TTL, SPARKLINE_LS_TTL, EXTENDED_PRICE_MEM_TTL, EXTENDED_PRICE_LS_TTL } from './cache';
-import type { BatchPriceData } from './cache';
+import { threeLayerCache, SPARKLINE_MEM_TTL, SPARKLINE_LS_TTL, EXTENDED_PRICE_MEM_TTL, EXTENDED_PRICE_LS_TTL } from './cache';
 import { cachedRequest, cachedRequestResult, makeCacheKey } from './dataCache';
 import { cacheScannerOptionChain } from './scannerOptionSnapshot';
-import { peekMarketData, requestMarketData, type DataFreshness, type RefreshMode } from './marketDataRequest';
-import { normalizeFiniteNumber } from './marketDataNormalize';
+import { isHttpCachedResponse, marketResponseFetchedAt, peekMarketData, requestMarketData, revalidationTransport, type DataFreshness, type MarketDataRequestMeta, type RefreshMode } from './marketDataRequest';
 import { normalizeOptionChainData } from './yahooOptionAdapter';
 import { getOptionsCacheKey, isValidOptionsChain, RejectedOptionChainError, OPTIONS_CACHE_SCHEMA_VERSION, OPTIONS_HARD_TTL_MS, OPTIONS_SOFT_TTL_MS, primeOptionsMarketDataCache } from './optionChainCache';
 import { fetchObservedMarketData } from './requestDiagnostics';
@@ -15,14 +13,6 @@ export { calculatePutDelta } from './putDelta';
 
 const API_BASE = '/api';
 
-// Revalidation must cross browser/CDN caches as well as the local broker cache.
-// Keep it distinct from `fresh`, which can override provider circuit cooldowns.
-function revalidationTransport(url: string, mode: RefreshMode | undefined): { url: string; cache?: RequestCache } {
-  return mode && mode !== 'cache-first'
-    ? { url: `${url}&revalidate=1&_=${Date.now()}`, cache: 'no-store' }
-    : { url };
-}
-
 interface FetchOptionsOptions {
   bypassCache?: boolean;
   fresh?: boolean;
@@ -31,81 +21,10 @@ interface FetchOptionsOptions {
   signal?: AbortSignal;
 }
 
-const BATCH_PRICE_SOFT_TTL = 3 * 60 * 1000;
-const BATCH_PRICE_HARD_TTL = 45 * 60 * 1000;
 const OPTIONS_SOFT_TTL = OPTIONS_SOFT_TTL_MS;
 const OPTIONS_HARD_TTL = OPTIONS_HARD_TTL_MS;
 
-function isValidBatchResponse(data: BatchPriceData, requestedTickers: string[]): boolean {
-  if (!data || typeof data !== 'object') return false;
-  const available = requestedTickers.filter(ticker => normalizeFiniteNumber(data[ticker]?.price) != null);
-  return available.length > 0 && available.some(ticker => (
-    'fiveDay' in data[ticker] && 'oneMonth' in data[ticker] && 'threeMonth' in data[ticker]
-  ));
-}
-
-export interface BatchPriceRequestResult {
-  data: BatchPriceData;
-  freshness: DataFreshness;
-  staleFallbackUsed: boolean;
-  fetchedAt: number;
-  cacheSource: 'memory' | 'persistent' | 'network' | 'stale-fallback';
-  /** Tickers actually returned by this network response, never cache-merged rows. */
-  networkTickers?: ReadonlySet<string>;
-}
-
-// All consumers of a deduplicated batch receive the same data object.
-const networkBatchMembers = new WeakMap<BatchPriceData, ReadonlySet<string>>();
-
-export async function fetchBatchPricesResult(tickers: string[], options: { mode?: RefreshMode; signal?: AbortSignal } = {}): Promise<BatchPriceRequestResult> {
-  const normalizedTickers = [...new Set(tickers.map(ticker => ticker.trim().toUpperCase()).filter(Boolean))];
-  const readExistingBatch = () => peekMarketData<BatchPriceData>({
-    key: BATCH_PRICE_KEY,
-    softTtlMs: BATCH_PRICE_SOFT_TTL,
-    hardTtlMs: BATCH_PRICE_HARD_TTL,
-    schemaVersion: 7,
-    validator: data => data != null && typeof data === 'object',
-  })?.data;
-  const result = await requestMarketData<BatchPriceData>({
-    key: BATCH_PRICE_KEY,
-    inFlightKey: `${BATCH_PRICE_KEY}:${[...normalizedTickers].sort().join(',')}`,
-    source: 'fetchBatchPrices',
-    endpoint: 'prices',
-    softTtlMs: BATCH_PRICE_SOFT_TTL,
-    hardTtlMs: BATCH_PRICE_HARD_TTL,
-    schemaVersion: 7,
-    mode: options.mode ?? 'cache-first',
-    allowStaleOnError: true,
-    signal: options.signal,
-    validator: data => isValidBatchResponse(data, normalizedTickers),
-    fetcher: async signal => {
-      const transport = revalidationTransport(`${API_BASE}/prices?tickers=${encodeURIComponent(normalizedTickers.join(','))}`, options.mode);
-      const res = await fetchObservedMarketData('prices', transport.url, { signal, cache: transport.cache }, 'fetchBatchPrices');
-      if (!res.ok) {
-        const error = new Error('Failed to fetch batch prices') as Error & { status: number };
-        error.status = res.status;
-        throw error;
-      }
-      const data = await res.json();
-      if (data.error) throw new Error(data.error);
-      const merged = { ...readExistingBatch(), ...data };
-      networkBatchMembers.set(merged, new Set(Object.keys(data)));
-      return merged;
-    },
-  });
-  return {
-    data: result.data,
-    freshness: result.meta.freshness,
-    staleFallbackUsed: result.meta.staleFallbackUsed,
-    fetchedAt: result.meta.fetchedAt,
-    cacheSource: result.meta.source,
-    networkTickers: networkBatchMembers.get(result.data),
-  };
-}
-
-export async function fetchBatchPrices(tickers: string[], options: { mode?: RefreshMode; signal?: AbortSignal } = {}): Promise<BatchPriceData> {
-  return (await fetchBatchPricesResult(tickers, options)).data;
-}
+export { fetchBatchPrices, fetchBatchPricesResult, type BatchPriceRequestResult } from './batchPrices';
 
 export function primeOptionsChainCache(ticker: string, date: number | undefined, data: OptionsChainData): boolean {
   const normalizedTicker = ticker.trim().toUpperCase();
@@ -114,12 +33,11 @@ export function primeOptionsChainCache(ticker: string, date: number | undefined,
   return primed;
 }
 
-function withRequestProvenance(data: OptionsChainData, cacheKey: string, meta: { source: string; fetchedAt: number; cachedAt?: number; staleFallbackUsed: boolean }): OptionsChainData {
-  const retained = meta.staleFallbackUsed || meta.source === 'stale-fallback';
-  const fetchedAt = retained
-    ? data.chainMeta?.fetchedAt ?? meta.fetchedAt
-    : meta.source === 'network' ? meta.fetchedAt : data.chainMeta?.fetchedAt ?? meta.fetchedAt;
-  const source = retained ? 'stale' : meta.source === 'network' ? data.chainMeta?.source === 'fresh' ? 'fresh' : 'network' : 'cache';
+function withRequestProvenance(data: OptionsChainData, cacheKey: string, meta: MarketDataRequestMeta, revalidated = false): OptionsChainData {
+  const retained = meta.staleFallbackUsed || (revalidated && meta.httpCacheHit);
+  const fetchedAt = data.chainMeta?.fetchedAt ?? meta.fetchedAt;
+  const source = retained ? 'stale' : meta.source !== 'network' || meta.httpCacheHit ? 'cache'
+    : data.chainMeta?.source === 'fresh' ? 'fresh' : 'network';
   return {
     ...data,
     chainMeta: {
@@ -136,9 +54,9 @@ function withRequestProvenance(data: OptionsChainData, cacheKey: string, meta: {
       cachedAt: meta.cachedAt ?? data.chainMeta?.cachedAt ?? null,
       timestampSource: data.chainMeta?.timestampSource,
       source,
-      freshness: retained ? 'stale' : 'fresh',
+      freshness: retained ? 'stale' : meta.freshness,
       staleFallbackUsed: retained,
-      retentionReason: retained ? 'Refresh failed; the last usable chain was retained.' : null,
+      retentionReason: retained ? 'Refresh did not obtain a new chain; the last usable chain was retained.' : null,
       fresh: source === 'fresh',
       cacheKey: data.chainMeta?.cacheKey ?? cacheKey,
       putCount: data.puts.length,
@@ -173,6 +91,7 @@ export async function fetchOptions(ticker: string, date?: number, options: Fetch
 
   const result = await requestMarketData<OptionsChainData>({
     key: cacheKey,
+    inFlightKey: `${cacheKey}:${mode}`,
     source,
     endpoint: 'options',
     softTtlMs: OPTIONS_SOFT_TTL,
@@ -183,6 +102,8 @@ export async function fetchOptions(ticker: string, date?: number, options: Fetch
     allowStaleOnError: true,
     signal: options.signal,
     validator,
+    getFetchedAt: data => data.chainMeta?.fetchedAt,
+    getHttpCacheHit: data => data.chainMeta?.source === 'cache',
     fetcher: async signal => {
     let url = `${API_BASE}/options?ticker=${encodeURIComponent(normalizedTicker)}&v=${OPTIONS_CACHE_SCHEMA_VERSION}`;
     if (date) url += `&date=${date}`;
@@ -190,26 +111,30 @@ export async function fetchOptions(ticker: string, date?: number, options: Fetch
     const transport = fresh ? { url, cache: 'no-store' as RequestCache } : revalidationTransport(url, mode);
     const res = await fetchObservedMarketData('options', transport.url, { signal, cache: transport.cache }, source);
     if (!res.ok) {
-      const error = new Error(`Failed to fetch options for ${normalizedTicker}`) as Error & { status: number };
-      error.status = res.status;
-      throw error;
+      throw Object.assign(new Error(`Failed to fetch options for ${normalizedTicker}`), {
+        status: res.status, providerFailure: res.headers.get('x-putscanner-failure-scope') !== 'ticker',
+      });
     }
     const data = await res.json();
     if (data.error) throw new Error(data.error);
 
+    const fetchedAt = marketResponseFetchedAt(res);
     const chain = normalizeOptionChainData(
       data,
       normalizedTicker,
       date,
       cacheKey,
-      fresh ? 'fresh' : 'network',
-      previousCachedPutCount
+      isHttpCachedResponse(res) ? 'cache' : fresh ? 'fresh' : 'network',
+      previousCachedPutCount,
+      { observedAt: fetchedAt },
     );
-    if (chain.chainMeta?.integrity?.status === 'invalid') throw new RejectedOptionChainError(chain);
+    if (fetchedAt === 0 || (fetchedAt != null && Date.now() - fetchedAt > OPTIONS_HARD_TTL) || !validator(chain)) {
+      throw new RejectedOptionChainError(chain);
+    }
     return chain;
     },
   });
-  const normalized = withRequestProvenance(result.data, cacheKey, result.meta);
+  const normalized = withRequestProvenance(result.data, cacheKey, result.meta, mode !== 'cache-first');
   cacheScannerOptionChain(normalizedTicker, normalized);
   return normalized;
 }
@@ -414,30 +339,37 @@ export async function fetchTickerDetail(
 ): Promise<TickerDetailData> {
   const normalizedTicker = ticker.trim().toUpperCase();
   const cacheKey = makeCacheKey(['ticker-detail-v2', normalizedTicker, date]);
+  const mode = options.fresh ? 'fresh' : options.bypassCache ? 'revalidate' : 'cache-first';
   const detailResult = await cachedRequestResult(
     cacheKey,
     5 * 60 * 1000,
     async signal => {
-      let url = `${API_BASE}/ticker-detail?ticker=${encodeURIComponent(normalizedTicker)}&v=3`;
+      let url = `${API_BASE}/ticker-detail?ticker=${encodeURIComponent(normalizedTicker)}&v=4`;
       if (date) url += `&date=${date}`;
       if (options.fresh) url += `&fresh=1&_=${Date.now()}`;
-      const response = await fetchObservedMarketData('ticker-detail', url, { ...(options.fresh ? { cache: 'no-store' as RequestCache } : {}), signal }, 'fetchTickerDetail');
+      const transport = options.fresh ? { url, cache: 'no-store' as const } : revalidationTransport(url, mode);
+      const response = await fetchObservedMarketData('ticker-detail', transport.url, { cache: transport.cache, signal }, 'fetchTickerDetail');
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
-        const error = new Error(body.message || `We couldn't load options for ${normalizedTicker}.`) as Error & { status: number; code: TickerDetailErrorCode };
+        const error = new Error(body.message || `We couldn't load options for ${normalizedTicker}.`) as Error & { status: number; code: TickerDetailErrorCode; providerFailure: boolean };
         error.status = response.status;
+        error.providerFailure = response.headers.get('x-putscanner-failure-scope') !== 'ticker';
         error.code = body.code === 'INVALID_INPUT' || body.code === 'INVALID_SYMBOL' ? body.code : 'PROVIDER_FAILURE';
         throw error;
       }
       if (body.availability !== 'optionable' && body.availability !== 'no_options') throw new Error('Unverified ticker optionability.');
+      const fetchedAt = marketResponseFetchedAt(response);
       const normalizedOptions = normalizeOptionChainData(
         body.options,
         normalizedTicker,
         date,
         getOptionsCacheKey(normalizedTicker, date),
-        options.fresh ? 'fresh' : 'network',
+        isHttpCachedResponse(response) ? 'cache' : options.fresh ? 'fresh' : 'network',
         null,
+        { observedAt: fetchedAt },
       );
+      if (fetchedAt === 0 || (fetchedAt != null && Date.now() - fetchedAt > 45 * 60_000)
+        || !isValidOptionsChain(normalizedOptions, date ?? null, normalizedTicker)) throw new RejectedOptionChainError(normalizedOptions);
       return {
         options: normalizedOptions,
         extendedPrice: body.extendedPrice ?? null,
@@ -447,8 +379,11 @@ export async function fetchTickerDetail(
     },
     {
       bypassCache: options.bypassCache || options.fresh,
+      inFlightKey: `${cacheKey}:${mode}`,
+      getFetchedAt: value => value.options.chainMeta?.fetchedAt,
+      getHttpCacheHit: value => value.options.chainMeta?.source === 'cache',
       hardTtlMs: 45 * 60 * 1000,
-      schemaVersion: 2,
+      schemaVersion: 3,
       allowStaleOnError: !options.fresh,
       signal: options.signal,
       validator: value => value?.options != null && isValidOptionsChain(value.options, date ?? null, normalizedTicker)
@@ -460,7 +395,7 @@ export async function fetchTickerDetail(
   );
   const data = {
     ...detailResult.data,
-    options: withRequestProvenance(detailResult.data.options, getOptionsCacheKey(normalizedTicker, date), detailResult.meta),
+    options: withRequestProvenance(detailResult.data.options, getOptionsCacheKey(normalizedTicker, date), detailResult.meta, mode !== 'cache-first'),
   };
   primeOptionsChainCache(normalizedTicker, date, data.options);
   return data;

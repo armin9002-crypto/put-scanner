@@ -10,6 +10,7 @@ export interface CacheRecord<T> {
   fetchedAt: number;
   observedAt?: number;
   cachedAt?: number;
+  httpCacheHit?: boolean;
   softExpiresAt: number;
   hardExpiresAt: number;
   schemaVersion: number;
@@ -24,6 +25,7 @@ export interface MarketDataRequestMeta {
   staleFallbackUsed: boolean;
   observedAt?: number;
   cachedAt?: number;
+  httpCacheHit?: boolean;
 }
 
 export interface MarketDataRequestResult<T> {
@@ -45,6 +47,9 @@ interface MarketDataRequestOptions<T> {
   timeoutMs?: number;
   signal?: AbortSignal;
   storage?: 'local' | 'session' | 'none';
+  cacheResult?: boolean;
+  getFetchedAt?: (data: T) => number | undefined;
+  getHttpCacheHit?: (data: T) => boolean;
   validator: (data: T) => boolean;
   fetcher: (signal: AbortSignal) => Promise<T>;
 }
@@ -67,6 +72,25 @@ const inFlight = new Map<string, InFlightRequest>();
 const providerHealth = new Map<RequestEndpoint, ProviderHealth>();
 const FAILURE_THRESHOLD = 3;
 const CIRCUIT_COOLDOWN_MS = 45_000;
+
+// Keep transport revalidation separate from the broker's 'fresh' circuit override.
+export function revalidationTransport(url: string, mode: RefreshMode | undefined): { url: string; cache?: RequestCache } {
+  return mode && mode !== 'cache-first'
+    ? { url: `${url}&revalidate=1&_=${Date.now()}`, cache: 'no-store' }
+    : { url };
+}
+
+export function isHttpCachedResponse(response: Response): boolean {
+  return Number(response.headers.get('age')) > 0 || /\b(HIT|STALE)\b/i.test(response.headers.get('x-vercel-cache') ?? '');
+}
+
+export function marketResponseFetchedAt(response: Response): number | undefined {
+  const acquiredAt = normalizeMarketTimestamp(response.headers.get('x-putscanner-fetched-at'));
+  if (acquiredAt != null) return acquiredAt;
+  // HTTP Age measures time in transit/cache, which cannot prove when the
+  // provider was contacted. A cached legacy response has unknown provenance.
+  return isHttpCachedResponse(response) ? 0 : undefined;
+}
 
 function getStorage(type: 'local' | 'session' | 'none'): Storage | null {
   if (type === 'none') return null;
@@ -154,10 +178,16 @@ function writeRecord<T>(options: MarketDataRequestOptions<T>, data: T, fetchedAt
     fetchedAt,
     observedAt: providerObservationTime(data, fetchedAt),
     cachedAt: Date.now(),
+    httpCacheHit: options.getHttpCacheHit?.(data) || undefined,
     softExpiresAt: fetchedAt + options.softTtlMs,
     hardExpiresAt: fetchedAt + options.hardTtlMs,
     schemaVersion: options.schemaVersion,
   };
+  if (options.cacheResult === false) return record;
+  if (options.getFetchedAt) {
+    const current = readRecord(options)?.record;
+    if (current && current.fetchedAt > fetchedAt) return record;
+  }
   memoryCache.set(options.key, record);
   const storage = getStorage(options.storage ?? 'local');
   try { storage?.setItem(options.key, JSON.stringify(record)); } catch { /* storage full or unavailable */ }
@@ -183,6 +213,7 @@ function noteFailure(endpoint: RequestEndpoint): void {
 }
 
 function isProviderFailure(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null && 'providerFailure' in error && error.providerFailure === false) return false;
   const status = typeof error === 'object' && error !== null && 'status' in error
     ? Number((error as { status?: unknown }).status)
     : null;
@@ -241,6 +272,7 @@ function resultFromRecord<T>(record: CacheRecord<T>, source: 'memory' | 'persist
       staleFallbackUsed: source === 'stale-fallback',
       observedAt: recordObservationTime(record),
       cachedAt: record.cachedAt,
+      httpCacheHit: record.httpCacheHit,
     },
   };
 }
@@ -276,8 +308,9 @@ export function primeMarketDataCache<T>(options: {
 }
 
 export async function requestMarketData<T>(options: MarketDataRequestOptions<T>): Promise<MarketDataRequestResult<T>> {
+  if (options.signal?.aborted) throw abortReason(options.signal);
   const mode = options.mode ?? 'cache-first';
-  const cached = readRecord(options);
+  const cached = options.cacheResult === false ? null : readRecord(options);
   const cachedFreshness = cached ? freshnessOf(cached.record) : 'expired';
   recordRequestDiagnostic(options.endpoint, 'attempted', options.source);
 
@@ -320,13 +353,13 @@ export async function requestMarketData<T>(options: MarketDataRequestOptions<T>)
       const data = await options.fetcher(controller.signal);
       if (controller.signal.aborted) throw abortReason(controller.signal);
       if (!options.validator(data)) throw new Error(`Invalid ${options.endpoint} response`);
-      const record = writeRecord(options, data);
+      const record = writeRecord(options, data, options.getFetchedAt?.(data));
       noteSuccess(options.endpoint);
       recordRequestDiagnostic(options.endpoint, 'success', options.source, Date.now() - startedAt);
       return {
         data,
         meta: {
-          freshness: 'fresh' as const,
+          freshness: freshnessOf(record),
           source: 'network' as const,
           fetchedAt: record.fetchedAt,
           networkCall: true,
@@ -334,6 +367,7 @@ export async function requestMarketData<T>(options: MarketDataRequestOptions<T>)
           staleFallbackUsed: false,
           observedAt: recordObservationTime(record),
           cachedAt: record.cachedAt,
+          httpCacheHit: record.httpCacheHit,
         },
       };
     } catch (error) {

@@ -39,10 +39,14 @@ export async function cachedRequestResult<T>(
     schemaVersion?: number;
     allowStaleOnError?: boolean;
     signal?: AbortSignal;
+    inFlightKey?: string;
+    getFetchedAt?: (data: T) => number | undefined;
+    getHttpCacheHit?: (data: T) => boolean;
   } = {},
 ): Promise<MarketDataRequestResult<T>> {
   return requestMarketData({
     key,
+    inFlightKey: options.inFlightKey,
     source: options.diagnosticsSource ?? 'cachedRequest',
     endpoint: options.diagnosticsEndpoint ?? 'price',
     softTtlMs: ttlMs,
@@ -52,6 +56,8 @@ export async function cachedRequestResult<T>(
     allowStaleOnError: options.allowStaleOnError ?? true,
     signal: options.signal,
     storage: options.storage,
+    getFetchedAt: options.getFetchedAt,
+    getHttpCacheHit: options.getHttpCacheHit,
     validator: options.validator ?? (() => true),
     fetcher: signal => request(signal),
   });

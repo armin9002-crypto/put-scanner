@@ -13,6 +13,7 @@ import { loadPortfolioTrades } from '../lib/portfolioStorage';
 import { subscribeToDurableMutations } from '../lib/cloudState/syncEvents';
 import { buildOpenPortfolioContractKeys, isWatchlistContractInOpenPortfolio } from '../lib/watchlistPortfolioMembership';
 import { fetchOptions, fetchBatchPricesResult } from '../lib/api';
+import type { BatchPriceEvidence } from '../lib/batchPrices';
 import type { OptionsChainData } from '../lib/types';
 import { calculateDte, isFiniteNumber } from '../lib/optionMetrics';
 import { formatDate as formatDisplayDate, formatOptionLastTradeDate, formatOptionPrice, formatPercentPoints } from '../lib/format';
@@ -35,6 +36,14 @@ import { buildWatchlistExcelExport, downloadWatchlistExcelExport } from '../lib/
 const OptionDetailDrawer = lazy(() => import('../components/OptionDetailDrawer'));
 
 type LiveRow = WatchlistLiveRow;
+
+function priceStatusLabel(status: BatchPriceEvidence | null): string | null {
+  if (!status) return null;
+  if (status.source === 'unavailable') return 'Batch price unavailable';
+  if (status.retained) return 'Batch price retained';
+  if (status.freshness === 'stale' || status.freshness === 'expired') return 'Batch price stale';
+  return null;
+}
 
 function PortfolioMembershipDot({ inOpenPortfolio }: { inOpenPortfolio: boolean }) {
   const label = inOpenPortfolio ? 'In open Portfolio' : 'Not in open Portfolio';
@@ -134,6 +143,8 @@ export default function WatchlistPage() {
   const [openPortfolioContractKeys, setOpenPortfolioContractKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [loading, setLoading] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [priceStatuses, setPriceStatuses] = useState<Record<string, BatchPriceEvidence>>({});
+  const [priceRefreshSummary, setPriceRefreshSummary] = useState<string | null>(null);
   const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
   const [sortField, setSortField] = useState<SortField>('dte');
   const [sortDir, setSortDir] = useState<SortDir>('asc');
@@ -232,6 +243,9 @@ export default function WatchlistPage() {
         if ((error as { name?: unknown })?.name === 'AbortError') throw error;
         return null;
       });
+      const nextPriceStatuses = batchResult?.byTicker ?? {};
+      const missingTickers = batchResult?.missingTickers ?? [];
+      const retainedTickers = batchResult?.retainedTickers ?? [];
 
       const requestItems = currentItems
         .filter(item => {
@@ -249,15 +263,17 @@ export default function WatchlistPage() {
         }),
       });
       const optionsByKey = acquired.byKey;
-      let partialFailure = batchResult == null || batchResult?.staleFallbackUsed === true;
+      let partialFailure = batchResult == null || batchResult?.staleFallbackUsed === true || missingTickers.length > 0 || retainedTickers.length > 0;
 
       const refreshed = currentItems.map(item => {
         const key = canonicalOptionChainKey(item.ticker, item.expiryTimestamp);
         const hasRequest = optionsByKey.has(key);
         const optData = optionsByKey.get(key) ?? null;
         if (hasRequest && (optData == null || optData.chainMeta?.staleFallbackUsed === true)) partialFailure = true;
-        const price = batchResult?.data[item.ticker]?.price ?? optData?.currentPrice ?? null;
-        const merged = mergeWatchlistRefreshItem(item, optData, price, hasRequest && (optData == null || optData.chainMeta?.staleFallbackUsed === true));
+        const ticker = item.ticker.trim().toUpperCase();
+        const priceStatus = nextPriceStatuses[ticker];
+        const price = batchResult?.data[ticker]?.price ?? null;
+        const merged = mergeWatchlistRefreshItem(item, optData, price, hasRequest && (optData == null || optData.chainMeta?.staleFallbackUsed === true), priceStatus?.freshness !== 'fresh');
         if (merged.status === 'quote_inconsistent') partialFailure = true;
         return merged;
       });
@@ -265,8 +281,14 @@ export default function WatchlistPage() {
       if (!isWatchlistRefreshCurrent(refreshGeneration, refreshGenerationRef.current, controller.signal)) return;
       const stored = markWatchlistItems(refreshed);
       setItems(stored);
+      setPriceStatuses(nextPriceStatuses);
       setLastRefreshed(new Date());
-      if (partialFailure) setRefreshError('Watchlist refresh could not be completed. Saved contracts were preserved.');
+      const summaryParts = [
+        missingTickers.length ? `${missingTickers.length} unavailable` : null,
+        retainedTickers.length ? `${retainedTickers.length} retained` : null,
+      ].filter(Boolean);
+      setPriceRefreshSummary(summaryParts.length ? `Prices: ${summaryParts.join(' · ')}` : null);
+      if (partialFailure) setRefreshError(summaryParts.length ? `Watchlist refresh completed with partial prices. ${summaryParts.join(' · ')}. Saved contracts were preserved.` : 'Watchlist refresh could not be completed. Saved contracts were preserved.');
     } catch {
       if (isWatchlistRefreshCurrent(refreshGeneration, refreshGenerationRef.current, controller.signal)) {
         setRefreshError('Watchlist refresh could not be completed. Saved contracts were preserved.');
@@ -428,7 +450,7 @@ export default function WatchlistPage() {
     return (
       <div className="mobile-route-page mobile-financial-table-route watchlist-page min-h-[100dvh]" style={{ backgroundColor: 'var(--bg)' }}>
         <div className="flex min-h-[52px] items-center gap-2 border-b px-3.5" style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface)' }}>
-          <div className="mr-auto min-w-0"><div className="truncate text-[13px] font-semibold" style={{ color: 'var(--text)' }}>{items.length} saved {items.length === 1 ? 'contract' : 'contracts'}</div><div className="truncate text-[10px]" style={{ color: 'var(--text-dim)' }}>{lastRefreshed ? `Refresh completed ${lastRefreshed.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Saved snapshots'}</div></div>
+          <div className="mr-auto min-w-0"><div className="truncate text-[13px] font-semibold" style={{ color: 'var(--text)' }}>{items.length} saved {items.length === 1 ? 'contract' : 'contracts'}</div><div className="truncate text-[10px]" style={{ color: priceRefreshSummary ? 'var(--yellow)' : 'var(--text-dim)' }}>{priceRefreshSummary ?? (lastRefreshed ? `Refresh completed ${lastRefreshed.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Saved snapshots')}</div></div>
           <span className="sr-only" aria-live="polite">Watchlist sorted by {sortField} {sortDir === 'asc' ? 'ascending' : 'descending'}</span>
           <select value={sortField} onChange={event => handleSortSelection(event.target.value as SortField)} className="min-h-11 min-w-0 max-w-[112px] flex-none rounded-lg px-2 text-[12px] outline-none" aria-label="Sort watchlist" style={{ backgroundColor: 'var(--input-bg)', border: '1px solid var(--border)', color: 'var(--text)' }}><option value="dte">DTE</option><option value="ticker">Ticker</option><option value="annYieldBid">AY Bid</option><option value="lastTradeDate">Last Trade</option><option value="strike">Strike</option><option value="delta">Delta</option><option value="iv">IV</option><option value="added">Added</option></select>
           <button type="button" onClick={toggleSortDirection} className="pressable flex h-11 w-11 flex-none items-center justify-center rounded-lg text-sm font-semibold" aria-label={`Sort ${sortDir === 'asc' ? 'descending' : 'ascending'}`} style={{ color: 'var(--accent-light)' }}>{sortDir === 'asc' ? '↑' : '↓'}</button>
@@ -452,6 +474,7 @@ export default function WatchlistPage() {
                 const openDetails = () => setSelectedOption({ sourceRowKey: row.id, option: optionDetailFromWatchlistRow(row), ticker: row.ticker, expirationLabel: row.expiryFormatted, dte: row.dte, underlyingPrice: row.currentPrice });
                 const inOpenPortfolio = isWatchlistContractInOpenPortfolio(row, openPortfolioContractKeys);
                 const muted = row.expired || row.status === 'unavailable';
+                const tickerPriceStatus = priceStatusLabel(priceStatuses[row.ticker]);
                 const freshness = getOptionLastTradeFreshness(row.lastTradeDate);
                 const path = buildOptionsPath(row.ticker, row.expiryTimestamp);
                 return (
@@ -469,6 +492,7 @@ export default function WatchlistPage() {
                         <button type="button" className="mobile-financial-table-action" aria-label={`${row.note ? 'Edit' : 'Add'} note for ${row.ticker}`} title={row.note ? row.note : 'Add note'} onClick={event => { event.stopPropagation(); noteInputActionRef.current = null; setEditingNote(row.id); setNoteText(row.note); }}>
                           <StickyNote className={`h-3.5 w-3.5 ${row.note ? 'fill-current' : ''}`} style={{ color: row.note ? 'var(--accent-light)' : 'var(--text-dim)' }} />
                         </button>
+                        {tickerPriceStatus && <span title={tickerPriceStatus} aria-label={tickerPriceStatus} className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: 'var(--yellow)' }} />}
                       </div>
                     </th>
                     <td title={row.dte != null ? `${row.dte} DTE` : undefined}>{row.expiryFormatted}</td>
@@ -564,6 +588,7 @@ export default function WatchlistPage() {
               {sortedRows.map(row => {
                 const mutedStyle = row.expired || row.status === 'unavailable' ? { opacity: 0.65 } : {};
                 const inOpenPortfolio = isWatchlistContractInOpenPortfolio(row, openPortfolioContractKeys);
+                const tickerPriceStatus = priceStatusLabel(priceStatuses[row.ticker]);
                 return (
                   <div
                     key={row.id}
@@ -591,6 +616,7 @@ export default function WatchlistPage() {
                           {(row.status === 'refresh_failed' || row.status === 'unavailable') && <AlertTriangle className="w-3 h-3" />}
                           {row.statusLabel}
                         </span>
+                        {tickerPriceStatus && <span className="text-[9px]" style={{ color: 'var(--yellow)' }} title={tickerPriceStatus}>{tickerPriceStatus}</span>}
                         <button
                           onClick={event => {
                             event.stopPropagation();
@@ -629,7 +655,7 @@ export default function WatchlistPage() {
                       </div>
                       <div className="text-right">
                         <div className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-dim)' }}>Price</div>
-                        <div className="font-mono" style={{ color: 'var(--text)' }}>{formatMoney(row.currentPrice)}</div>
+                        <div className="font-mono" style={{ color: tickerPriceStatus ? 'var(--yellow)' : 'var(--text)' }} title={tickerPriceStatus ?? undefined}>{formatMoney(row.currentPrice)}</div>
                       </div>
                       <div>
                         <div className="text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-dim)' }}>Last / Bid / Ask</div>
@@ -726,6 +752,7 @@ export default function WatchlistPage() {
                     const bgStyle = idx % 2 !== 0 ? { backgroundColor: 'var(--row-alt)' } : {};
                     const mutedStyle = row.expired || row.status === 'unavailable' ? { opacity: 0.65 } : {};
                     const inOpenPortfolio = isWatchlistContractInOpenPortfolio(row, openPortfolioContractKeys);
+                    const tickerPriceStatus = priceStatusLabel(priceStatuses[row.ticker]);
                     const group = groupedRows.find(candidate => candidate.rows.some(candidateRow => candidateRow.id === row.id));
                     const groupStart = group?.rows[0]?.id === row.id;
 
@@ -758,7 +785,7 @@ export default function WatchlistPage() {
                             className="inline-flex items-center font-mono font-bold hover:opacity-80 transition-opacity min-h-[28px]"
                             style={{ color: 'var(--accent-light)' }}
                           >
-                            {row.ticker}
+                            {row.ticker}{tickerPriceStatus && <span className="ml-1 inline-block h-1.5 w-1.5 rounded-full" title={tickerPriceStatus} aria-label={tickerPriceStatus} style={{ backgroundColor: 'var(--yellow)' }} />}
                           </Link>
                         </td>
                         <td className="px-1.5 py-0.5 text-right font-mono tabular-nums whitespace-nowrap" style={mutedStyle}>

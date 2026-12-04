@@ -1,12 +1,12 @@
 import { sameYahooInstrument, isStandardYahooPut } from '../../shared/yahooOptionIdentity.js';
-import { primeMarketDataCache } from './marketDataRequest.ts';
+import { peekMarketData, primeMarketDataCache } from './marketDataRequest.ts';
 import { getOptionChainExpirationEvidence } from './optionExpiryNavigation.ts';
 import { parseYahooOptionSymbol } from './optionMarketIntegrity.ts';
 import type { OptionsChainData } from './types.ts';
 
 export const OPTIONS_SOFT_TTL_MS = 15 * 60 * 1_000;
 export const OPTIONS_HARD_TTL_MS = 2 * 60 * 60 * 1_000;
-export const OPTIONS_CACHE_SCHEMA_VERSION = 8;
+export const OPTIONS_CACHE_SCHEMA_VERSION = 9;
 
 export function getOptionsCacheKey(ticker: string, date?: number): string {
   return `options_v2_${ticker.trim().toUpperCase()}_${date ?? 'initial'}`;
@@ -45,18 +45,25 @@ export function isValidOptionsChain(value: OptionsChainData, requestedExpiration
 }
 
 export function primeOptionsMarketDataCache(ticker: string, date: number | undefined, data: OptionsChainData): boolean {
-  return primeMarketDataCache({
+  const options = {
     key: getOptionsCacheKey(ticker, date),
     softTtlMs: OPTIONS_SOFT_TTL_MS,
     hardTtlMs: OPTIONS_HARD_TTL_MS,
     schemaVersion: OPTIONS_CACHE_SCHEMA_VERSION,
-    validator: value => isValidOptionsChain(value, date ?? null, ticker),
-  }, data, data.chainMeta?.fetchedAt);
+    validator: (value: OptionsChainData) => isValidOptionsChain(value, date ?? null, ticker),
+  };
+  const fetchedAt = data.chainMeta?.fetchedAt;
+  if (fetchedAt == null || !Number.isFinite(fetchedAt) || Date.now() - fetchedAt > OPTIONS_HARD_TTL_MS
+    || data.chainMeta?.staleFallbackUsed) return false;
+  const previous = peekMarketData(options);
+  if (previous && previous.meta.fetchedAt >= fetchedAt) return false;
+  return primeMarketDataCache(options, data, fetchedAt);
 }
 
 /** Carries acquired raw facts without admitting the rejected chain to any cache. */
 export class RejectedOptionChainError extends Error {
   readonly chain: OptionsChainData;
+  readonly providerFailure = false;
   constructor(chain: OptionsChainData) {
     super('Option quote integrity rejected the acquired chain.');
     this.name = 'RejectedOptionChainError';

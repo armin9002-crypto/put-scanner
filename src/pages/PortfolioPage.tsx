@@ -180,11 +180,12 @@ const DataBackupModal = lazy(() => import('../components/DataBackupModal'));
 
 function assignedShareQuote(result: BatchPriceRequestResult | null, ticker: string, attemptedAt: string) {
   const quote = result?.data[ticker];
+  const evidence = result?.byTicker[ticker];
   const timestamp = normalizeMarketTimestamp(quote?.priceObservedAt);
   const observedAt = timestamp == null ? attemptedAt : new Date(timestamp).toISOString();
-  const returned = result?.cacheSource !== 'network' || result.networkTickers?.has(ticker);
-  const price = timestamp == null || timestamp > Date.parse(attemptedAt) || quote?.providerSymbol !== ticker || !returned ? null : sanitizePositive(quote?.price);
-  return { price, observedAt, attemptedAt, basisDate: usMarketDateIso(observedAt), stale: result?.freshness !== 'fresh' || result.staleFallbackUsed };
+  const price = timestamp == null || timestamp > Date.parse(attemptedAt) || quote?.providerSymbol !== ticker || evidence?.retained
+    ? null : sanitizePositive(quote?.price);
+  return { price, observedAt, attemptedAt, basisDate: usMarketDateIso(observedAt), stale: evidence?.freshness !== 'fresh' };
 }
 
 async function collectAssignmentEvidence(
@@ -2062,7 +2063,7 @@ export default function PortfolioPage() {
     setTrades(loadPortfolioTrades());
   }, []);
 
-  const handleRefreshOpenTrades = useCallback(async () => {
+  const handleRefreshOpenTrades = useCallback(async (mode: 'cache-first' | 'revalidate' = 'revalidate') => {
     if (quoteRefreshInFlightRef.current) return;
     quoteRefreshInFlightRef.current = true;
     const controller = new AbortController();
@@ -2083,12 +2084,12 @@ export default function PortfolioPage() {
 
       const nowIso = new Date().toISOString();
       const tickers = [...new Set([...open, ...assignedHoldings].map(trade => trade.ticker))];
-      const batchPriceResult = await fetchBatchPricesResult(tickers, { mode: 'revalidate', signal: controller.signal }).catch(error => {
+      const batchPriceResult = await fetchBatchPricesResult(tickers, { mode, signal: controller.signal }).catch(error => {
         if ((error as { name?: unknown })?.name === 'AbortError') throw error;
         return null;
       });
       const batchPrices = batchPriceResult?.data ?? null;
-      let partialFailure = batchPriceResult == null || batchPriceResult.staleFallbackUsed;
+      let partialFailure = batchPriceResult == null || batchPriceResult.staleFallbackUsed || batchPriceResult.missingTickers.length > 0;
       const requestItems = open.map(trade => {
         const timestamp = isoToUnixSeconds(trade.expiration);
         return timestamp == null ? null : { ticker: trade.ticker, expirationTimestamp: timestamp };
@@ -2098,7 +2099,7 @@ export default function PortfolioPage() {
         requestItems.length > 0 ? acquireOptionChains<OptionsChainData>(requestItems, {
           source: 'Portfolio:refreshOpenTrades',
           limit: 3,
-          fetchChain: (ticker, timestamp) => acquirePortfolioValuationChain(() => fetchOptions(ticker, timestamp, { source: 'Portfolio:refreshOpenTrades', refreshMode: 'revalidate', signal: controller.signal })),
+          fetchChain: (ticker, timestamp) => acquirePortfolioValuationChain(() => fetchOptions(ticker, timestamp, { source: 'Portfolio:refreshOpenTrades', refreshMode: mode, signal: controller.signal })),
         })
         : { byKey: new Map<string, OptionsChainData>(), failedKeys: new Set<string>() },
       ]);
@@ -2128,19 +2129,16 @@ export default function PortfolioPage() {
         const key = timestamp == null ? '' : canonicalOptionChainKey(trade.ticker, timestamp);
         const optData = optionsByKey.get(key) ?? null;
         const failed = failedKeys.has(key);
-        const underlying = sanitizePositive(batchPrices?.[trade.ticker]?.price) ?? sanitizePositive(optData?.currentPrice);
-        const providerMarketSeconds = [
-          batchPrices?.[trade.ticker]?.providerMarketTime,
-          optData?.chainMeta?.providerMarketTime,
-        ].filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0);
-        const providerMarketTime = providerMarketSeconds.length > 0
-          ? new Date(Math.max(...providerMarketSeconds) * 1000).toISOString()
-          : undefined;
-        const cacheTime = optData?.chainMeta?.cachedAt != null
-          ? new Date(optData.chainMeta.cachedAt).toISOString()
-          : batchPriceResult && batchPriceResult.cacheSource !== 'network'
-            ? new Date(batchPriceResult.fetchedAt).toISOString()
-            : undefined;
+        const ticker = trade.ticker.trim().toUpperCase();
+        const priceEvidence = batchPriceResult?.byTicker[ticker];
+        const batchQuote = batchPrices?.[ticker];
+        const currentBatchPrice = priceEvidence?.freshness === 'fresh' ? sanitizePositive(batchQuote?.price) : null;
+        const underlying = currentBatchPrice ?? (!failed ? sanitizePositive(optData?.currentPrice) : null);
+        const providerMarketSeconds = currentBatchPrice != null ? batchQuote?.providerMarketTime : optData?.chainMeta?.providerMarketTime;
+        const providerMarketTime = typeof providerMarketSeconds === 'number' && Number.isFinite(providerMarketSeconds) && providerMarketSeconds > 0
+          ? new Date(providerMarketSeconds * 1000).toISOString() : undefined;
+        const cachedAt = currentBatchPrice != null ? priceEvidence?.cachedAt : optData?.chainMeta?.cachedAt;
+        const cacheTime = cachedAt != null ? new Date(cachedAt).toISOString() : undefined;
 
         const exactPut = findExactPortfolioPut(trade, optData);
         const exactLast = portfolioExactLast(exactPut, new Date(optData?.chainMeta?.fetchedAt ?? Date.now()).toISOString());
@@ -2198,11 +2196,11 @@ export default function PortfolioPage() {
           volume: put.volume ?? null,
           openInterest: put.openInterest ?? null,
           dte: remainingDte,
-          refreshedAt: nowIso,
+          refreshedAt: new Date(optData.chainMeta?.fetchedAt ?? Date.now()).toISOString(),
           providerMarketAt: providerMarketTime,
           cachedAt: cacheTime,
           timestampSource: providerMarketTime ? 'provider_market_time' : 'observed_at',
-          availabilityStatus: 'live',
+          availabilityStatus: optData.chainMeta?.freshness === 'stale' ? 'stale' : 'live',
           lastFallbackOnly,
           refreshOutcome: 'current',
           optionIntegrityStatus: put.integrity?.status ?? 'clean',
@@ -2216,7 +2214,11 @@ export default function PortfolioPage() {
       const reconciled = mergePortfolioMarketRefresh(latest, refreshed);
       const persisted = persistTrades(reconciled);
       setRefreshWarning(!persisted || partialFailure);
-      if (persisted && !partialFailure) setLastRefreshed(new Date());
+      if (persisted && !partialFailure) {
+        const acquiredAt = Math.min(batchPriceResult?.fetchedAt || Infinity,
+          ...[...optionsByKey.values()].map(chain => chain?.chainMeta?.fetchedAt ?? Infinity));
+        if (Number.isFinite(acquiredAt)) setLastRefreshed(new Date(acquiredAt));
+      }
     } catch {
       if (refreshGeneration === quoteRefreshGenerationRef.current && !controller.signal.aborted) setRefreshWarning(true);
     } finally {
@@ -2245,7 +2247,7 @@ export default function PortfolioPage() {
     autoRefreshStartedRef.current = true;
     const timer = window.setTimeout(() => {
       if (autoRefreshStartTimerRef.current === timer) autoRefreshStartTimerRef.current = null;
-      void handleRefreshOpenTrades();
+      void handleRefreshOpenTrades('cache-first');
     }, 0);
     autoRefreshStartTimerRef.current = timer;
 
@@ -2477,7 +2479,7 @@ export default function PortfolioPage() {
             <button onClick={() => { setShowMaintenance(true); setMaintenanceMessage(''); }} className="button-secondary inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs whitespace-nowrap" style={{ backgroundColor: 'var(--surface)', color: 'var(--text)', border: '1px solid var(--border)' }}>
               <Wrench className="w-3.5 h-3.5" /> Maintenance
             </button>
-            <button onClick={handleRefreshOpenTrades} disabled={refreshing || refreshTargetCount === 0} data-action-tier="primary" className="button-primary portfolio-refresh-action inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap" style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}>
+            <button onClick={() => void handleRefreshOpenTrades()} disabled={refreshing || refreshTargetCount === 0} data-action-tier="primary" className="button-primary portfolio-refresh-action inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap" style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}>
               {refreshing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
               {refreshableAssignedTrades.length ? 'Refresh Market Marks' : 'Refresh Open Trades'}
             </button>

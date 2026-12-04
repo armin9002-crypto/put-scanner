@@ -723,6 +723,8 @@ export default function OptionsPage() {
     ? observedLabel ? `Refresh failed - showing retained data observed ${observedLabel}` : 'Refresh failed - showing retained data'
     : chainMeta?.staleFallbackUsed
     ? observedLabel ? `Retained stale - observed ${observedLabel}` : 'Retained stale'
+    : chainMeta?.freshness === 'stale'
+    ? observedLabel ? `Cached stale - observed ${observedLabel}` : 'Cached stale'
     : staleCachedChain
     ? observedLabel ? `Cached - observed ${observedLabel}` : 'Cached'
     : chainMeta?.source === 'fresh'
@@ -743,10 +745,10 @@ export default function OptionsPage() {
       warnings.push('Very few put strikes returned. Refresh or verify on Yahoo.');
     }
     if (staleCachedChain && debugOptionsEnabled) {
-      warnings.push('This chain is from local cache and is older than 10 minutes. Click Refresh for a fresh Yahoo chain.');
+      warnings.push('This chain has older cached evidence. Click Refresh to request a new Yahoo chain.');
     }
     if (chainMeta.staleFallbackUsed) {
-      warnings.push('Yahoo refresh failed. The last usable cached chain is still displayed.');
+      warnings.push(chainMeta.retentionReason ?? 'The last usable cached chain is still displayed.');
     }
     if (
       chainMeta.source === 'fresh' &&

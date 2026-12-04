@@ -119,7 +119,7 @@ export async function yahooFetch(url, options = {}) {
     else if (response.ok) noteSuccess(endpoint);
     return response;
   } catch (error) {
-    noteYahooFailure(endpoint);
+    if (!options.signal?.aborted) noteYahooFailure(endpoint);
     throw error;
   } finally {
     clearTimeout(timeout);

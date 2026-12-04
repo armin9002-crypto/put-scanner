@@ -71,10 +71,11 @@ export interface BatchPriceData {
     providerMarketTime?: number | null;
     /** Timestamp paired with the reported price (not response retrieval time). */
     priceObservedAt?: number | null;
+    /** When the server acquired this ticker's provider response. */
+    acquiredAt?: number;
   };
 }
 
-export const BATCH_PRICE_KEY = 'price_cache_batch_v5';
 export const SPARKLINE_MEM_TTL = TEN_MINUTES;
 export const SPARKLINE_LS_TTL = FIFTEEN_MINUTES;
 export const EXTENDED_PRICE_MEM_TTL = TEN_MINUTES;
