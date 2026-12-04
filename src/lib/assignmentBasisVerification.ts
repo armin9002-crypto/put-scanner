@@ -1,7 +1,7 @@
 import { fetchObservedMarketData } from './requestDiagnostics.ts';
 import { peekMarketData, clearMarketDataCache, requestMarketData, type RefreshMode } from './marketDataRequest.ts';
 import { isAssignmentIsoDate, type PortfolioAssignment } from './portfolioAssignment.ts';
-import { isUsEquityTradingSession } from './usMarketCalendar.ts';
+import { coversUsEquitySessions } from './usMarketCalendar.ts';
 
 export interface AssignmentBasisEvidence {
   ticker: string;
@@ -41,12 +41,6 @@ export function assignmentBasisStartDate(basisConfirmedThrough: string) {
 
 function positiveInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-}
-
-function eachSession(from: string, through: string) {
-  const sessions: string[] = [];
-  for (let date = from; date <= through; date = nextDate(date)) if (isUsEquityTradingSession(date)) sessions.push(date);
-  return sessions;
 }
 
 /**
@@ -131,7 +125,7 @@ function completeInterval(evidence: AssignmentBasisEvidence) {
   if (!validEvidence(evidence) || !evidence.splitEvidenceComplete || evidence.providerSymbol !== evidence.ticker
     || evidence.from > evidence.through || Date.parse(evidence.through) - Date.parse(evidence.from) > 36600 * DAY_MS) return false;
   const sessions = new Set(evidence.sessions);
-  if (!eachSession(evidence.from, evidence.through).every(date => sessions.has(date))) return false;
+  if (!coversUsEquitySessions(sessions, evidence.from, evidence.through)) return false;
   let priorDate = '';
   for (const split of evidence.splits) {
     if (!split || !isAssignmentIsoDate(split.date) || !sessions.has(split.date)

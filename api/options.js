@@ -33,7 +33,7 @@ export default async function handler(req, res) {
       },
       onRetry: () => observation.noteRetry(),
     });
-    const inspection = inspectYahooOptionData(data, date);
+    const inspection = inspectYahooOptionData(data, ticker, date);
     if (inspection.status === 'incomplete') {
       const error = new Error(`Yahoo returned an incomplete option chain for ${ticker}`);
       error.status = 502;

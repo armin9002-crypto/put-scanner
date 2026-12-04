@@ -134,7 +134,7 @@ async function captureDesktop(page: Page, testInfo: TestInfo) {
   if (!browser) throw new Error('UI-5 theme capture requires a browser-backed context.');
   const themeContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   await themeContext.addInitScript(({ expiration }) => {
-    localStorage.setItem('scanner_option_expirations_v1', JSON.stringify({ TQQQ: { dates: [expiration], updatedAt: '2026-08-27T12:00:00.000Z' } }));
+    localStorage.setItem('scanner_option_expirations_v2', JSON.stringify({ TQQQ: { dates: [expiration], updatedAt: '2026-08-27T12:00:00.000Z' } }));
     if (!localStorage.getItem('put_scanner_theme')) localStorage.setItem('put_scanner_theme', 'dark');
   }, { expiration: EXPIRY_JAN });
   const themePage = await themeContext.newPage();
@@ -157,7 +157,7 @@ test.describe('UI-5 complete deterministic visual review', () => {
   test.skip(!(phase === 'baseline' || phase === 'final') || suite !== 'ui5', 'Run through npm run visual:ui5 -- baseline|final.');
   test.beforeEach(async ({ page }) => {
     await page.addInitScript(({ expiration }) => {
-      localStorage.setItem('scanner_option_expirations_v1', JSON.stringify({ TQQQ: { dates: [expiration], updatedAt: '2026-08-27T12:00:00.000Z' } }));
+      localStorage.setItem('scanner_option_expirations_v2', JSON.stringify({ TQQQ: { dates: [expiration], updatedAt: '2026-08-27T12:00:00.000Z' } }));
       if (!localStorage.getItem('put_scanner_theme')) localStorage.setItem('put_scanner_theme', 'dark');
       localStorage.removeItem('put_scanner_debug_layout');
       localStorage.removeItem('put_scanner_debug_network');

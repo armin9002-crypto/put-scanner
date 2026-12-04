@@ -27,6 +27,10 @@ NY and AY use the same denominator on discovery, Portfolio, and History surfaces
 
 ## Quote, contract, and lifecycle definitions
 
+Daily underlying change compares the regular market price with the preceding regular session's close. Dollar change and percentage change use the same reference, including when a same-symbol, same-session intraday chart supplies it. Yahoo's explicit `previousClose` can supply this reference. Its `chartPreviousClose` supplies it on a one-day chart for the quoted session. On longer daily charts the scanner uses the timestamped close for the exact preceding U.S. equity session. A missing reference leaves daily change unavailable.
+
+For example, on December 2, 2026, Yahoo returned TQQQ at $52.27. The one-day intraday previous close was $53.13, also the December 1 daily close. The five-day chart's `chartPreviousClose` was $46.19 and the three-month chart's was $69.60. Daily change was −$0.86 (−1.62%). The same three-month range reference was present in the batched spark response. [Yahoo one-day chart](https://query1.finance.yahoo.com/v8/finance/chart/TQQQ?interval=1m&range=1d) · [Yahoo three-month chart](https://query1.finance.yahoo.com/v8/finance/chart/TQQQ?interval=1d&range=3mo)
+
 - Bid, Ask, and Last are normalized provider values. A valid zero remains zero. Invalid, negative where invalid, or non-finite values are unavailable.
 - Mid is `(bid + ask) / 2` only for valid ordered quotes. It is a reference value, not a fill guarantee.
 - Selected mark is the user-visible Bid, Ask, Last, or Mid basis used for position calculations. Mark basis remains visible. For existing open Portfolio positions only, an unavailable selected mark may use a finite positive exact-contract provider Last, regardless of age. Rejected executable quotes remain rejected; Last fallback is valuation-only and retains original last-trade/observation provenance. Current value, P&L, captured premium, Current NY/AY, and aggregates consume the same canonical mark formulas. Last does not supply current Greeks, liquidity, or execution eligibility. Scanner, Screener, Watchlist, Recommendations, and resolved History semantics are unchanged.

@@ -18,7 +18,7 @@ test.beforeEach(async ({ page }) => {
     // Deliberately obsolete account data: Stage 7A must never render it.
     localStorage.setItem('put_scanner_portfolio_trades', JSON.stringify([{ id: 'legacy-b', ticker: 'LEGACYB', notes: 'LEGACY B' }]));
     localStorage.setItem('put_scanner_watchlist', JSON.stringify([{ id: 'legacy-watch', ticker: 'LEGACYB', note: 'LEGACY WATCH B' }]));
-    localStorage.setItem('scanner_option_expirations_v1', JSON.stringify({
+    localStorage.setItem('scanner_option_expirations_v2', JSON.stringify({
       TQQQ: { dates: [nearExpiration, exactExpiration], updatedAt: new Date().toISOString() },
     }));
   }, { nearExpiration: NEAR_EXPIRATION, exactExpiration: EXACT_EXPIRATION });

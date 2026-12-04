@@ -1,3 +1,4 @@
+import { verifiedYahooOptionInstrument, isShareOptionInstrument, isStandardYahooPut, isExplicitEmptyYahooChain } from '../../shared/yahooOptionIdentity.js';
 import { normalizeFiniteNumber, normalizeNonNegativeNumber, normalizePositiveNumber, normalizeTimestampSeconds, normalizeYahooIvPercent } from './marketDataNormalize.ts';
 import type { ExpirationDate, OptionChainSource, OptionContract, OptionsChainData } from './types';
 import { normalizeMarketTimestamp } from './marketTimestamp.ts';
@@ -18,6 +19,7 @@ function normalizeProviderMarketTime(value: unknown): number | null {
 export interface YahooOptionContract {
   contractSymbol?: string | null;
   contractSize?: string | null;
+  nonStandard?: boolean | null;
   currency?: string | null;
   inTheMoney?: boolean | null;
   strike?: number | null;
@@ -102,6 +104,9 @@ function mapYahooPut(contract: YahooOptionContract & { strike: number }): Option
     volume: normalizeNonNegativeNumber(contract.volume),
     openInterest: normalizeNonNegativeNumber(contract.openInterest),
     contractSymbol: contract.contractSymbol ?? null,
+    contractSize: contract.contractSize,
+    currency: contract.currency,
+    nonStandard: contract.nonStandard,
     rawLastPrice: contract.lastPrice ?? null,
     rawBid: contract.bid ?? null,
     rawAsk: contract.ask ?? null,
@@ -112,31 +117,20 @@ function mapYahooPut(contract: YahooOptionContract & { strike: number }): Option
   };
 }
 
-function validateYahooPutContract(contract: YahooOptionContract, requestedExpiration: number | null, returnedExpiration: number | null): string[] {
-  const warnings: string[] = [];
-  if (!Number.isFinite(contract.strike)) warnings.push('Invalid or missing strike.');
-  ([['lastPrice', contract.lastPrice], ['bid', contract.bid], ['ask', contract.ask], ['impliedVolatility', contract.impliedVolatility], ['openInterest', contract.openInterest], ['volume', contract.volume], ['lastTradeDate', contract.lastTradeDate]] as const)
-    .forEach(([label, value]) => { if (value != null && !Number.isFinite(value)) warnings.push(`${label} is not finite.`); });
-  const parsed = parseYahooOptionSymbol(contract.contractSymbol);
-  if (parsed.type && parsed.type !== 'P') warnings.push(`Contract symbol appears to be a ${parsed.type === 'C' ? 'call' : parsed.type}.`);
-  const expectedExpiration = requestedExpiration ?? returnedExpiration;
-  if (parsed.expiration != null && expectedExpiration != null && parsed.expiration !== expectedExpiration) warnings.push(`Contract symbol expiration ${parsed.expiration} does not match expected ${expectedExpiration}.`);
-  if (parsed.strike != null && Number.isFinite(contract.strike) && Math.abs(parsed.strike - Number(contract.strike)) > 0.001) warnings.push(`Contract symbol strike ${parsed.strike} does not match Yahoo strike ${contract.strike}.`);
-  return warnings;
-}
-
 export function normalizeOptionChainData(data: unknown, ticker: string, date: number | undefined, cacheKey: string, source: OptionChainSource, previousCachedPutCount: number | null, provenance: OptionChainProvenanceOverride = {}): OptionsChainData {
   const result = (data as { optionChain?: { result?: unknown[] } })?.optionChain?.result?.[0] as {
-    quote?: { regularMarketPrice?: number | null; regularMarketTime?: number | null; longName?: string | null; shortName?: string | null; quoteType?: string | null };
+    underlyingSymbol?: string | null;
+    quote?: { symbol?: string | null; regularMarketPrice?: number | null; regularMarketTime?: number | null; longName?: string | null; shortName?: string | null; quoteType?: string | null };
     expirationDates?: number[];
     options?: Array<{ puts?: YahooOptionContract[]; calls?: YahooOptionContract[]; expirationDate?: number }>;
   } | undefined;
   const fetchedAt = provenance.observedAt ?? Date.now();
   const freshness = provenance.freshness ?? (source === 'stale' ? 'stale' : 'fresh');
-  if (!result) return {
+  const providerSymbol = verifiedYahooOptionInstrument(result, ticker);
+  if (!result || !providerSymbol) return {
     expirations: [], puts: [], currentPrice: 0,
     instrument: { name: null, quoteType: null },
-    chainMeta: { ticker, requestedExpiration: date ?? null, returnedExpiration: null, expirationDate: null, fetchedAt, providerMarketTime: null, cachedAt: provenance.cachedAt ?? null, timestampSource: 'observed_at', source, freshness, staleFallbackUsed: provenance.staleFallbackUsed ?? source === 'stale', fresh: source === 'fresh', cacheKey, putCount: 0, callCount: 0, putStrikeMin: null, putStrikeMax: null, callStrikeMin: null, callStrikeMax: null, yahooExpirationDatesCount: 0, previousCachedPutCount, validationWarnings: provenance.retentionReason ? [provenance.retentionReason] : [] },
+    chainMeta: { ticker, requestedExpiration: date ?? null, returnedExpiration: null, expirationDate: null, fetchedAt, providerMarketTime: null, cachedAt: provenance.cachedAt ?? null, timestampSource: 'observed_at', source, freshness, staleFallbackUsed: provenance.staleFallbackUsed ?? source === 'stale', fresh: source === 'fresh', cacheKey, putCount: 0, callCount: 0, putStrikeMin: null, putStrikeMax: null, callStrikeMin: null, callStrikeMax: null, yahooExpirationDatesCount: 0, previousCachedPutCount, validationWarnings: ['Missing or contradictory Yahoo instrument identity.'], retentionReason: provenance.retentionReason },
   };
 
   const currentPrice = normalizePositiveNumber(result.quote?.regularMarketPrice) ?? 0;
@@ -158,9 +152,12 @@ export function normalizeOptionChainData(data: unknown, ticker: string, date: nu
     })
     .filter((expiration): expiration is ExpirationDate => expiration != null);
   const putsByStrike = new Map<number, OptionContract>();
+  const expectedExpiration = requestedExpiration ?? chainExpiration;
+  const shareInstrument = isShareOptionInstrument(result);
   putsRaw.filter((put): put is YahooOptionContract & { strike: number } => {
-    validateYahooPutContract(put, requestedExpiration, chainExpiration).forEach(warning => validationWarnings.push(`${put.contractSymbol ?? `strike ${put.strike ?? 'unknown'}`}: ${warning}`));
-    return Number.isFinite(put.strike) && parseYahooOptionSymbol(put.contractSymbol).type !== 'C';
+    const eligible = expectedExpiration != null && shareInstrument && isStandardYahooPut(put, ticker, expectedExpiration);
+    if (!eligible) validationWarnings.push(`${put.contractSymbol ?? 'Unknown put'}: incompatible contract identity or deliverable.`);
+    return eligible;
   }).forEach(rawPut => {
     const put = mapYahooPut(rawPut);
     const existing = putsByStrike.get(put.strike);
@@ -169,6 +166,11 @@ export function normalizeOptionChainData(data: unknown, ticker: string, date: nu
   const normalizedPuts = [...putsByStrike.values()].sort((a, b) => a.strike - b.strike);
   const assessed = assessPutOptionSurface(normalizedPuts, { requestedExpiration, returnedExpiration: chainExpiration });
   const puts = assessed.puts;
+  const providerConfirmedEmpty = puts.length === 0 && isExplicitEmptyYahooChain(result);
+  if (puts.length === 0 && !providerConfirmedEmpty) {
+    assessed.integrity.status = 'invalid';
+    assessed.integrity.reasonCodes.push('CONTRACT_IDENTITY_MISMATCH');
+  }
   const expirationEvidence = requestedExpiration == null
     ? undefined
     : getOptionChainExpirationEvidence(
@@ -182,6 +184,6 @@ export function normalizeOptionChainData(data: unknown, ticker: string, date: nu
       name: result.quote?.longName?.trim() || result.quote?.shortName?.trim() || null,
       quoteType: result.quote?.quoteType?.trim().toUpperCase() || null,
     },
-    chainMeta: { ticker, requestedExpiration, returnedExpiration: chainExpiration, expirationDate: chainExpiration, expirationEvidence, fetchedAt, providerMarketTime: normalizeProviderMarketTime(result.quote?.regularMarketTime), cachedAt: provenance.cachedAt ?? null, timestampSource: normalizeProviderMarketTime(result.quote?.regularMarketTime) != null ? 'provider_market_time' : 'observed_at', source, freshness, staleFallbackUsed: provenance.staleFallbackUsed ?? source === 'stale', retentionReason: provenance.retentionReason ?? null, fresh: source === 'fresh', cacheKey, putCount: puts.length, callCount: callsRaw.length, putStrikeMin: putRange.min, putStrikeMax: putRange.max, callStrikeMin: callRange.min, callStrikeMax: callRange.max, yahooExpirationDatesCount: expirationDates.length, previousCachedPutCount, validationWarnings, integrity: assessed.integrity },
+    chainMeta: { ticker, providerSymbol, providerConfirmedEmpty, requestedExpiration, returnedExpiration: chainExpiration, expirationDate: chainExpiration, expirationEvidence, fetchedAt, providerMarketTime: normalizeProviderMarketTime(result.quote?.regularMarketTime), cachedAt: provenance.cachedAt ?? null, timestampSource: normalizeProviderMarketTime(result.quote?.regularMarketTime) != null ? 'provider_market_time' : 'observed_at', source, freshness, staleFallbackUsed: provenance.staleFallbackUsed ?? source === 'stale', retentionReason: provenance.retentionReason ?? null, fresh: source === 'fresh', cacheKey, putCount: puts.length, callCount: callsRaw.length, putStrikeMin: putRange.min, putStrikeMax: putRange.max, callStrikeMin: callRange.min, callStrikeMax: callRange.max, yahooExpirationDatesCount: expirationDates.length, previousCachedPutCount, validationWarnings, integrity: assessed.integrity },
   };
 }

@@ -1,5 +1,6 @@
 import { normalizeFiniteNumber, normalizePositiveNumber, normalizeProviderTimestampSeconds, readYahooJson, yahooFetch } from './_lib/yahoo.js';
 import { observeMarketRequest } from './_lib/requestObservability.js';
+import { yahooDailyChange } from './_lib/dailyChange.js';
 
 export default async function handler(req, res) {
   const observation = observeMarketRequest(req, res, { endpoint: 'price', tickerCount: 1 });
@@ -47,11 +48,8 @@ export default async function handler(req, res) {
     }
     const meta = result.meta;
     const price = normalizePositiveNumber(meta.regularMarketPrice);
-    const prev = normalizePositiveNumber(meta.chartPreviousClose ?? meta.previousClose);
-    const change = price != null && prev != null ? price - prev : null;
-    const changePct = change != null && prev != null ? (change / prev) * 100 : null;
-
-    const response = { price, change, changePct, previousClose: prev, providerMarketTime: normalizeProviderTimestampSeconds(meta.regularMarketTime) };
+    const response = { price, providerMarketTime: normalizeProviderTimestampSeconds(meta.regularMarketTime) };
+    let intraday;
 
     // If intraday data requested, include sparkline
     if (interval === '1m' && range === '1d') {
@@ -69,21 +67,21 @@ export default async function handler(req, res) {
       let fiveDay = null;
       if (len >= 6) {
         const past = filtered[len - 6];
-        if (past > 0) fiveDay = ((price - past) / past) * 100;
+        if (price != null && past > 0) fiveDay = ((price - past) / past) * 100;
       }
 
       // 1-month change: ~22 trading days ago
       let oneMonth = null;
       if (len >= 22) {
         const past = filtered[len - 22];
-        if (past > 0) oneMonth = ((price - past) / past) * 100;
+        if (price != null && past > 0) oneMonth = ((price - past) / past) * 100;
       }
 
       // 3-month change: ~66 trading days ago
       let threeMonth = null;
       if (len >= 66) {
         const past = filtered[len - 66];
-        if (past > 0) threeMonth = ((price - past) / past) * 100;
+        if (price != null && past > 0) threeMonth = ((price - past) / past) * 100;
       }
 
       // 52-week high
@@ -107,10 +105,9 @@ export default async function handler(req, res) {
             onAttempt: noteProviderAttempt,
           });
           const intradayData = await readYahooJson(intradayRes, 'price');
-          const intradayResult = intradayData.chart?.result?.[0];
-          const intradayCloses = intradayResult?.indicators?.quote?.[0]?.close || [];
+          intraday = intradayData.chart?.result?.[0];
+          const intradayCloses = intraday?.indicators?.quote?.[0]?.close || [];
           response.sparkline = intradayCloses.map(normalizeFiniteNumber).filter(v => v != null);
-          response.previousClose = normalizePositiveNumber(intradayResult?.meta?.chartPreviousClose) ?? response.previousClose;
         } catch {
           response.sparkline = [];
         }
@@ -122,7 +119,7 @@ export default async function handler(req, res) {
     res.setHeader('Cache-Control', req.query.revalidate === '1' ? 'private, no-store' : extended
       ? 'public, s-maxage=300, stale-while-revalidate=900'
       : 'public, s-maxage=120, stale-while-revalidate=300');
-    return res.status(200).json(response);
+    return res.status(200).json({ ...response, ...yahooDailyChange(result, intraday) });
   } catch(e) {
     return res.status(500).json({ error: e.message });
   }

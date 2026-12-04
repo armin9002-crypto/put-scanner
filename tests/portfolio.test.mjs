@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildExpirationScheduleGroups, buildFlatScheduleTrades, buildUnderlyingScheduleGroups } from '../src/lib/portfolioAnalytics.ts';
 import { calculateCurrentOptionMark, calculatePortfolioMarkSummary, calculatePortfolioSummary } from '../src/lib/portfolioMetrics.ts';
-import { archiveExpiredOpenTrades, assessExpirationCorporateActionBasis, isExpiredUnresolvedOpenTrade, markExpirationPricePending, resolveExpiredTradeWithClose, selectExpirationClose } from '../src/lib/portfolioExpirationArchive.ts';
+import { archiveExpiredOpenTrades, getExpirationClosePrice, assessExpirationCorporateActionBasis, isExpiredUnresolvedOpenTrade, markExpirationPricePending, resolveExpiredTradeWithClose, selectExpirationClose } from '../src/lib/portfolioExpirationArchive.ts';
 import { resolveEntryVixFromPoints, resolvePortfolioEntryVix, selectEntryVixClose, unresolvedEntryVixDates } from '../src/lib/portfolioEntryVix.ts';
 import { persistPortfolioGroupMode, readCollapsedExpirationGroups, readCollapsedUnderlyingGroups, readPortfolioGroupMode, setAllExpirationGroupsCollapsed, toggleCollapsedExpirationGroup } from '../src/lib/portfolioSchedulePreferences.ts';
 import { normalizePortfolioTrade, readPortfolioTrades, writePortfolioTrades } from '../src/lib/portfolioStorage.ts';
@@ -249,9 +249,10 @@ test('entry VIX batches many missing entry dates into one request and never refe
 
 test('expiration close selection prefers exact date then nearest prior trading day', () => {
   const points = [{ timestamp: 1, date: '2026-06-18', price: 49 }, { timestamp: 2, date: '2026-06-19', price: 51 }, { timestamp: 3, date: '2026-06-22', price: 55 }];
-  assert.deepEqual(selectExpirationClose(points, '2026-06-19'), { closePrice: 51, closeDate: '2026-06-19', warning: undefined });
+  assert.deepEqual(selectExpirationClose(points, '2026-06-18'), { closePrice: 49, closeDate: '2026-06-18', warning: undefined });
   const prior = selectExpirationClose(points, '2026-06-21');
-  assert.equal(prior.closeDate, '2026-06-19');
+  assert.equal(prior.closeDate, '2026-06-18', 'Friday June 19 was a holiday');
+  assert.equal(selectExpirationClose(points.slice(0, 1), '2026-06-22'), null, 'missing Monday close');
   assert.match(prior.warning, /prior trading-day/);
 });
 
@@ -269,24 +270,21 @@ test('expired positions resolve worthless or ITM and retain pending fallback sta
   assert.equal(markExpirationPricePending(expired).status, 'expired_price_pending');
 });
 
-test('automatic expiration sweep archives exact lots, preserves pending economics, and leaves 0 DTE open', async () => {
+test('automatic expiration sweep archives exact lots, preserves pending economics, and leaves 0 DTE open', async t => {
   const now = new Date('2026-06-21T12:00:00Z');
-  const base = trade({ expiration: '2026-06-19', soldDate: '2026-05-01', latestMarketData: undefined });
-  const pointsByTicker = {
-    TST: [{ timestamp: Date.parse('2026-06-19T00:00:00Z') / 1000, date: '2026-06-19', price: 55 }],
-    ITM: [{ timestamp: Date.parse('2026-06-19T00:00:00Z') / 1000, date: '2026-06-19', price: 45 }],
-  };
+  const base = trade({ expiration: '2026-06-19', soldDate: '2026-06-18', latestMarketData: undefined });
+  const prices = { TST: 55, ITM: 45 };
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 502 }));
   const result = await archiveExpiredOpenTrades([
-    base,
-    trade({ id: 'itm', ticker: 'ITM', expiration: '2026-06-19', soldDate: '2026-05-01', latestMarketData: undefined }),
-    trade({ id: 'pending', expiration: '2026-06-19', soldDate: '2026-05-01', ticker: 'NOHISTORY', latestMarketData: undefined }),
-    trade({ id: 'today', expiration: '2026-06-21', soldDate: '2026-05-01', latestMarketData: undefined }),
+    base, { ...base, id: 'itm', ticker: 'ITM' }, { ...base, id: 'pending', ticker: 'NOHISTORY' },
+    { ...base, id: 'today', expiration: '2026-06-21' },
   ], {
     now,
-    findRichHistory: (ticker) => ticker === 'NOHISTORY' ? null : {
-      ticker, timeframe: 'custom', points: pointsByTicker[ticker] ?? [], corporateActions: [], fetchedAt: Date.now(),
+    findRichHistory: ticker => ticker === 'NOHISTORY' ? null : {
+      ticker, providerSymbol: ticker, metadata: { interval: '1d' }, corporateActionEvidenceComplete: true,
+      points: [{ timestamp: Date.parse('2026-06-18T13:30:00Z') / 1000, date: '2026-06-18', price: prices[ticker] }],
+      corporateActions: [], fetchedAt: now.getTime(),
     },
-    fetchClose: async () => null,
   });
   const byId = new Map(result.trades.map(item => [item.id, item]));
   assert.equal(byId.get('t1').status, 'expired');
@@ -299,6 +297,69 @@ test('automatic expiration sweep archives exact lots, preserves pending economic
   assert.equal(byId.get('pending').status, 'expired_price_pending');
   assert.equal(byId.get('pending').finalOptionValue, undefined);
   assert.equal(byId.get('today').status, 'open', '0 DTE remains current on expiration day');
+});
+
+test('historical lookup compares the original strike only with a proven as-traded session close', async t => {
+  const snapshot = Date.parse('2025-11-21T22:00:00Z');
+  t.mock.method(Date, 'now', () => snapshot);
+  const point = day => ({ date: day, timestamp: Date.parse(day + 'T14:30:00Z') / 1000, price: 80 });
+  const points = ['2025-11-17', '2025-11-18', '2025-11-19', '2025-11-20', '2025-11-21'].map(point);
+  const history = { ticker: 'TQQQ', providerSymbol: 'TQQQ', metadata: { interval: '1d' },
+    corporateActionEvidenceComplete: true, points, corporateActions: [], fetchedAt: snapshot };
+  let reply = history;
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async input => {
+    requests++;
+    const query = new URL(input, 'http://localhost').searchParams;
+    assert.equal(query.get('start'), '2025-11-17');
+    assert.equal(query.get('end'), '2025-11-22');
+    return Response.json(reply);
+  });
+  const read = (forceRefresh = true) => getExpirationClosePrice('TQQQ', '2025-11-19', {
+    contractStartDate: '2025-11-17', forceRefresh,
+  });
+  assert.equal((await read()).closePrice, 80);
+  assert.equal((await read(false)).closePrice, 80);
+  assert.equal(requests, 1, 'verified snapshot reused');
+  for (const [numerator, denominator, price] of [[2, 1, 40], [1, 5, 400]]) {
+    reply = { ...history, points: points.map(row => ({ ...row, price })),
+      corporateActions: [{ ...point('2025-11-20'), type: 'split', numerator, denominator }] };
+    await assert.rejects(read(), /later split/);
+  }
+  reply = { ...history, corporateActions: [{ ...point('2025-11-20'), type: 'dividend' }] };
+  assert.equal((await read()).closePrice, 80, 'later distributions do not restate Yahoo Close');
+  for (const overrides of [{ providerSymbol: 'SQQQ' }, { providerSymbol: null },
+    { corporateActionEvidenceComplete: undefined }, { points: points.filter(row => row.date !== '2025-11-19') },
+    { points: points.slice(0, 3) }]) {
+    reply = { ...history, ...overrides };
+    await assert.rejects(read(), /basis/i);
+    reply = history;
+    assert.equal((await read()).closePrice, 80, 'a complete retry recovers independently');
+  }
+});
+
+test('one cold acquisition serves multiple lots with independent deliverable windows', async t => {
+  const now = new Date('2025-11-22T19:00:00Z');
+  t.mock.method(Date, 'now', () => now.getTime());
+  const days = ['2025-11-17', '2025-11-18', '2025-11-19', '2025-11-20', '2025-11-21'];
+  const points = days.map(date => ({ date, timestamp: Date.parse(date + 'T14:30:00Z') / 1000, price: 80 }));
+  const ticker = 'TEST';
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    requests++;
+    return Response.json({ ticker, providerSymbol: ticker, points, corporateActionEvidenceComplete: true,
+      metadata: { interval: '1d' }, fetchedAt: now.getTime(), corporateActions: [{ ...points[1], type: 'dividend' }] });
+  });
+  const a = trade({ ticker, soldDate: days[0], expiration: days[4] });
+  const b = { ...a, id: 'later-entry', soldDate: days[2] };
+  const c = { ...b, id: 'other-expiry', expiration: days[3] };
+  const saved = { ...a, id: 'already-verified', status: 'expired', expirationClosePrice: 80 };
+  const result = await archiveExpiredOpenTrades([a, b, c, saved], { now });
+  assert.equal(requests, 1);
+  assert.equal(result.trades[0].status, 'expired_price_pending');
+  assert.equal(result.trades[1].realizedPnl, 400);
+  assert.equal(result.trades[2].finalOptionValue, 0);
+  assert.equal(result.trades[3], saved, 'archived facts are retained by reference');
 });
 
 const historicalInput = (overrides = {}) => ({
@@ -420,7 +481,7 @@ test('historical expiration corporate-action guard is deterministic across provi
   ], start, expiration).safe, true, 'an effective event on entry day is already reflected in that day\'s listed contract');
   assert.equal(assessExpirationCorporateActionBasis([
     action('LABU', 'dividend', '2025-06-21', { amount: 0.25 }),
-  ], start, expiration).safe, true, 'an event after expiration is irrelevant');
+  ], start, expiration).safe, true, 'a later dividend does not affect the original option deliverable');
   assert.equal(assessExpirationCorporateActionBasis([
     action('SSO', 'capital_gain', '2025-04-15', { amount: 0.5 }),
     action('SSO', 'dividend', '2025-06-10', { amount: 0.25 }),

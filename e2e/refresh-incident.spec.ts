@@ -15,7 +15,7 @@ test('Scanner accepts availability observed after request start, including bound
     await gate;
     const fetchedAt = await page.evaluate(() => Date.now() + 500);
     await route.fulfill({ json: {
-      datasetVersion: 4, fetchedAt, complete: false,
+      datasetVersion: 5, fetchedAt, complete: false,
       expirationsByTicker: { TQQQ: [Date.parse('2026-11-20T00:00:00Z') / 1000], QQUP: [] },
       errors: [{ ticker: 'SOXL', message: 'Incomplete provider metadata' }],
       diagnostics: { upstreamRequests: 3, maxObservedConcurrency: 3, circuitBreakerRejections: 0 },

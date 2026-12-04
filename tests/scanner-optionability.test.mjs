@@ -12,7 +12,7 @@ test.beforeEach(t => t.mock.timers.enable({ apis: ['Date'], now }));
 const future = Date.parse('2026-10-16T00:00:00Z') / 1000;
 const past = Date.parse('2026-09-11T00:00:00Z') / 1000;
 const hour = 3600000;
-const payload = (entries, extra = {}) => ({ datasetVersion: 4, fetchedAt: now, complete: false, expirationsByTicker: entries, errors: [], diagnostics: {}, ...extra });
+const payload = (entries, extra = {}) => ({ datasetVersion: 5, fetchedAt: now, complete: false, expirationsByTicker: entries, errors: [], diagnostics: {}, ...extra });
 function eligible(result, ticker, filter = 'all') {
   const state = buildExpirationState(result.expirationsByTicker, result.complete ? 'complete' : 'partial', result.errors);
   return tickerMatchesScannerExpiration(ticker, filter, state.availability, true, new Date(now), state.coverage);
@@ -29,7 +29,7 @@ function runtimeCache(initial = null) {
 
 function completeBackendDataset(fetchedAt, dates = [past, future]) {
   return {
-    datasetVersion: 4,
+    datasetVersion: 5,
     fetchedAt,
     complete: true,
     expirationsByTicker: Object.fromEntries(SCREENER_TICKERS.map(ticker => [ticker, dates])),
@@ -84,14 +84,14 @@ test('whole request fallback drops negatives and expired dates; provider observa
 });
 
 test('real shared request cache retains positive evidence after a failed next-session refresh', async t => {
-  const key = 'screener_expirations_v4';
+  const key = 'screener_expirations_v5';
   const originalFetch = globalThis.fetch;
   const observed = Date.parse('2026-09-18T21:00:00Z');
   const mondayOpen = Date.parse('2026-09-21T14:00:00Z');
   t.mock.method(Date, 'now', () => mondayOpen);
   const dynamicFuture = Math.floor(Date.parse('2026-10-16T00:00:00Z') / 1000);
   const previous = payload(Object.fromEntries(SCREENER_TICKERS.map(ticker => [ticker, ticker === 'TQQQ' ? [dynamicFuture] : []])), { complete: true, fetchedAt: observed });
-  primeMarketDataCache({ key, softTtlMs: 2 * hour, hardTtlMs: 14 * 86400000, schemaVersion: 4, storage: 'local', validator: () => true }, previous, observed);
+  primeMarketDataCache({ key, softTtlMs: 2 * hour, hardTtlMs: 14 * 86400000, schemaVersion: 5, storage: 'local', validator: () => true }, previous, observed);
   let requests = 0;
   globalThis.fetch = async () => { requests++; return Response.json({ error: 'unavailable' }, { status: 502 }); };
   try {
@@ -122,7 +122,7 @@ test('closed-market cold bootstrap serves backend last-known-good evidence to an
   assert.deepEqual(resolved.dataset.expirationsByTicker.TQQQ, [future]);
 
   const originalFetch = globalThis.fetch;
-  const key = 'screener_expirations_v4';
+  const key = 'screener_expirations_v5';
   clearMarketDataCache(key, 'local');
   globalThis.fetch = async () => Response.json(resolved.dataset);
   try {
@@ -197,11 +197,11 @@ test('QQUP stays in the registry while authoritative discovery drives absence, u
   const { buildScreenerExpirationDataset } = await import('../api/_lib/screenerBatch.js');
   const { ETF_LIST } = await import('../src/lib/etfs.ts');
   assert.ok(ETF_LIST.some(etf => etf.ticker === 'QQUP'));
-  const positive = { optionChain: { result: [{ expirationDates: [future], options: [{ expirationDate: future, puts: [{ strike: 10 }] }] }] } };
-  const negative = { optionChain: { result: [{ expirationDates: [], options: [] }] } };
-  const incomplete = { optionChain: { result: [{ quote: { regularMarketPrice: 10 } }] } };
+  const positive = ticker => ({ optionChain: { result: [{ quote: { symbol: ticker, quoteType: 'ETF' }, expirationDates: [future], options: [{ expirationDate: future, puts: [{ strike: 10, contractSize: 'REGULAR', currency: 'USD', contractSymbol: `${ticker}261016P00010000` }] }] }] } });
+  const negative = ticker => ({ optionChain: { result: [{ underlyingSymbol: ticker, expirationDates: [], options: [] }] } });
+  const incomplete = ticker => ({ optionChain: { result: [{ quote: { symbol: ticker, regularMarketPrice: 10 } }] } });
   for (const [response, status, show] of [[negative, 'absent', false], [incomplete, 'unknown', false], [positive, 'present', true]]) {
-    const dataset = await buildScreenerExpirationDataset({ fetchOptions: async ticker => ticker === 'QQUP' ? response : positive });
+    const dataset = await buildScreenerExpirationDataset({ fetchOptions: async ticker => ticker === 'QQUP' ? response(ticker) : positive(ticker) });
     assert.equal(dataset.complete, response !== incomplete, 'authoritative no-options does not make discovery incomplete');
     const result = normalizeScreenerExpirationAvailability({ ...dataset, fetchedAt: now }, false, now);
     assert.equal(classifyScreenerExpirationEvidence(result, 'QQUP', future), status);
@@ -295,7 +295,7 @@ test('normalized ticker keys preserve successes and a mixed-case authoritative n
 
 test('a returned dated put chain proves that expiration even when provider list metadata is missing', async () => {
   const { buildScreenerExpirationDataset } = await import('../api/_lib/screenerBatch.js');
-  const dataset = await buildScreenerExpirationDataset({ fetchOptions: async () => ({ optionChain: { result: [{ options: [{ expirationDate: future, puts: [{ strike: 10 }] }] }] } }) });
+  const dataset = await buildScreenerExpirationDataset({ fetchOptions: async ticker => ({ optionChain: { result: [{ quote: { symbol: ticker, quoteType: 'ETF' }, options: [{ expirationDate: future, puts: [{ strike: 10, contractSize: 'REGULAR', currency: 'USD', contractSymbol: `${ticker}261016P00010000` }] }] }] } }) });
   assert.equal(dataset.complete, true);
   assert.deepEqual(dataset.expirationsByTicker.QQUP, [future]);
   const unknown = await buildScreenerExpirationDataset({ fetchOptions: async () => ({ optionChain: { result: [{ options: [{ puts: [{ strike: 10 }] }] }] } }) });

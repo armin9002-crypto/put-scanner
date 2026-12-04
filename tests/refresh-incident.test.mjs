@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import priceHandler from '../api/price.js';
 import pricesHandler from '../api/prices.js';
+import { fetchYahooExtendedPrice } from '../api/_lib/extendedPrice.js';
+import { yahooDailyChange } from '../api/_lib/dailyChange.js';
 import optionsHandler from '../api/options.js';
 import { invalidateYahooSession, noteYahooFailure } from '../api/_lib/yahoo.js';
 import { normalLiquidResponse } from './fixtures/yahoo-options.mjs';
@@ -70,6 +72,70 @@ test('batch price fallback remains available without assigning it as-traded shar
   assert.equal(res.body.PAIR.price, 100);
   assert.equal(res.body.PAIR.priceObservedAt, null);
   assert.equal(res.body.PAIR.providerMarketTime, unrelatedMarketTime);
+  assert.equal(res.body.PAIR.change, null);
+});
+
+const epoch = date => Date.parse(date + 'T15:00:00Z') / 1000;
+const dailyChart = {
+  meta: { symbol: 'PAIR', regularMarketPrice: 102, regularMarketTime: epoch('2025-12-01'),
+    range: '3mo', dataGranularity: '1d', exchangeTimezoneName: 'America/New_York', chartPreviousClose: 60 },
+  timestamp: ['2025-11-24', '2025-11-25', '2025-11-26', '2025-11-28', '2025-12-01'].map(epoch),
+  indicators: { quote: [{ close: [70, 76, 88, 100, 102] }] },
+};
+
+test('daily changes across price endpoints use the preceding regular close and one consistent denominator', async t => {
+  const singleSession = { ...dailyChart,
+    meta: { ...dailyChart.meta, range: '1d', dataGranularity: '1m', chartPreviousClose: 96, previousClose: 96 },
+    timestamp: [epoch('2025-12-01')], indicators: { quote: [{ close: [102] }] },
+  };
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).includes('/spark?')) return Response.json({ spark: { result: [{ symbol: 'PAIR', response: [dailyChart] }] } });
+    return Response.json({ chart: { result: [String(url).includes('interval=1m') ? singleSession : dailyChart] } });
+  });
+  const batch = response();
+  await pricesHandler({ query: { tickers: 'PAIR' }, headers: {} }, batch);
+  assert.equal(batch.body.PAIR.change, 2);
+  assert.equal(batch.body.PAIR.changePct, 2);
+  assert.equal(batch.body.PAIR.threeMonth, (102 - 70) / 70 * 100);
+
+  for (const withSparkline of [false, true]) {
+    const single = response();
+    await priceHandler({ query: { ticker: 'PAIR', extended: 'true', includeSparkline: String(withSparkline) }, headers: {} }, single);
+    const detail = await fetchYahooExtendedPrice('PAIR', { includeSparkline: withSparkline });
+    const expected = withSparkline ? [96, 6, 6.25] : [100, 2, 2];
+    assert.deepEqual([single.body.previousClose, single.body.change, single.body.changePct], expected);
+    assert.deepEqual([detail.previousClose, detail.change, detail.changePercent], expected);
+  }
+});
+
+test('Yahoo previous close uses dated daily bars and reserves the range baseline for a matching one-day session', () => {
+  const expected = { previousClose: 100, change: 2, changePct: 2 };
+  // The chart may not yet contain today's bar. The prior session still qualifies.
+  assert.deepEqual(yahooDailyChange({ ...dailyChart, timestamp: dailyChart.timestamp.slice(0, -1),
+    indicators: { quote: [{ close: [70, 76, 88, 100] }] } }), expected);
+  // Thanksgiving was closed. Wednesday is the prior regular session for Friday.
+  const holiday = { ...dailyChart, meta: { ...dailyChart.meta, regularMarketTime: epoch('2025-11-28') } };
+  assert.equal(yahooDailyChange(holiday).previousClose, 88);
+  const missing = { ...dailyChart, indicators: { quote: [{ close: [70, 76, 88, null, 102] }] } };
+  assert.deepEqual(yahooDailyChange(missing), { previousClose: null, change: null, changePct: null });
+  const oneDay = { ...dailyChart, meta: { ...dailyChart.meta, range: '1d', chartPreviousClose: 100 },
+    timestamp: [epoch('2025-12-01')], indicators: { quote: [{ close: [102] }] } };
+  assert.deepEqual(yahooDailyChange(oneDay), expected);
+  assert.equal(yahooDailyChange({ ...oneDay, timestamp: [epoch('2025-11-26')] }).previousClose, null);
+  const otherSession = { meta: { ...oneDay.meta, previousClose: 58, regularMarketTime: epoch('2025-11-28') } };
+  assert.deepEqual(yahooDailyChange(dailyChart, otherSession), expected);
+  const otherSymbol = { meta: { ...oneDay.meta, previousClose: 58, symbol: 'OTHER' } };
+  assert.deepEqual(yahooDailyChange(dailyChart, otherSymbol), expected);
+});
+
+test('missing regular price cannot become a 100 percent loss in extended returns', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ chart: { result: [{
+    ...dailyChart, meta: { ...dailyChart.meta, regularMarketPrice: null },
+    indicators: { quote: [{ close: Array(66).fill(100) }] },
+  }] } }));
+  const single = response();
+  await priceHandler({ query: { ticker: 'PAIR', extended: 'true' }, headers: {} }, single);
+  assert.deepEqual([single.body.fiveDay, single.body.oneMonth, single.body.threeMonth], [null, null, null]);
 });
 
 test('HTTP cache revalidation does not override an open Yahoo options circuit', async t => {

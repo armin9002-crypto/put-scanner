@@ -101,7 +101,7 @@ test('normalization never manufactures returned expiration from the request', ()
   response.optionChain.result[0].options[0].puts.forEach(contract => { delete contract.contractSymbol; });
   response.optionChain.result[0].options[0].calls.forEach(contract => { delete contract.contractSymbol; });
 
-  const normalized = normalizeOptionChainData(response, 'TQQQ', EXPIRATION, 'watchlist-trust', 'network', null);
+  const normalized = normalizeOptionChainData(response, 'TST', EXPIRATION, 'watchlist-trust', 'network', null);
   assert.equal(normalized.chainMeta.returnedExpiration, null);
   assert.equal(normalized.chainMeta.expirationDate, null);
   assert.equal(normalized.chainMeta.expirationEvidence, 'unknown');

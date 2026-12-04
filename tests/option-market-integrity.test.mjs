@@ -25,10 +25,13 @@ function option(strike, bid, ask, extra = {}) {
 function chain(puts, integrity, extraMeta = {}) {
   return {
     expirations: [{ date: EXPIRATION, label: 'Oct 16', dte: 40 }],
-    puts,
+    puts: puts.map(put => ({
+      contractSymbol: `UPRO261016P${String(put.strike * 1000).padStart(8, '0')}`, currency: 'USD', contractSize: 'REGULAR', ...put,
+    })),
+    instrument: { name: null, quoteType: 'ETF' },
     currentPrice: 120,
     chainMeta: {
-      ticker: 'UPRO', requestedExpiration: EXPIRATION, returnedExpiration: EXPIRATION,
+      ticker: 'UPRO', providerSymbol: 'UPRO', requestedExpiration: EXPIRATION, returnedExpiration: EXPIRATION,
       expirationDate: EXPIRATION, fetchedAt: Date.parse('2026-09-04T15:00:00Z'),
       source: 'network', putCount: puts.length, integrity, ...extraMeta,
     },
@@ -52,8 +55,9 @@ test('UPRO dirty surface keeps raw facts but blocks executable pricing', () => {
 
 test('Yahoo normalization attaches canonical integrity without erasing provider evidence', () => {
   const response = { optionChain: { result: [{
-    quote: { regularMarketPrice: 120 }, expirationDates: [EXPIRATION],
+    quote: { symbol: 'UPRO', quoteType: 'ETF', regularMarketPrice: 120 }, expirationDates: [EXPIRATION],
     options: [{ expirationDate: EXPIRATION, puts: dirtyUpro.map(put => ({
+      contractSymbol: `UPRO261016P${String(put.strike * 1000).padStart(8, '0')}`, contractSize: 'REGULAR', currency: 'USD',
       strike: put.strike, bid: put.bid, ask: put.ask, lastPrice: put.last,
       impliedVolatility: 0.55, volume: put.volume, openInterest: put.openInterest,
     })), calls: [] }],
@@ -141,7 +145,7 @@ test('UNKNOWN non-empty expiration evidence is rejected without poisoning a prio
   const key = `expiration-cache-${Date.now()}-${Math.random()}`;
   const assessment = assessPutOptionSurface([option(100, 1, 1.1), option(105, 2, 2.1)]);
   const good = chain(assessment.puts, assessment.integrity, { expirationEvidence: 'match' });
-  const unknown = chain(assessment.puts, assessment.integrity, {
+  const unknown = chain(assessment.puts.map(put => ({ ...put, contractSymbol: null })), assessment.integrity, {
     requestedExpiration: null,
     returnedExpiration: null,
     expirationDate: null,

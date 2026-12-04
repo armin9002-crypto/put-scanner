@@ -1,3 +1,5 @@
+import { parseYahooOptionContractIdentity } from '../../shared/yahooOptionIdentity.js';
+export { parseYahooOptionContractIdentity, type YahooOptionContractIdentity } from '../../shared/yahooOptionIdentity.js';
 import type {
   OptionChainIntegrity,
   OptionContract,
@@ -22,31 +24,6 @@ function raise(assessments: MutableAssessment[], index: number, status: Exclude<
   const target = assessments[index];
   target.reasons.add(reason);
   if (status === 'invalid' || target.status === 'clean') target.status = status;
-}
-
-export interface YahooOptionContractIdentity {
-  ticker: string | null;
-  expiration: number | null;
-  type: 'C' | 'P' | null;
-  strike: number | null;
-}
-
-export function parseYahooOptionContractIdentity(symbol: string | null | undefined): YahooOptionContractIdentity {
-  const match = symbol?.match(/^(.+?)(\d{6})([CP])(\d{8})$/);
-  if (!match) return { ticker: null, expiration: null, type: null, strike: null };
-  const [, ticker, yymmdd, type, strikeRaw] = match;
-  const year = 2000 + Number(yymmdd.slice(0, 2));
-  const month = Number(yymmdd.slice(2, 4));
-  const day = Number(yymmdd.slice(4, 6));
-  const expirationMs = Date.UTC(year, month - 1, day);
-  const canonicalDate = new Date(expirationMs).toISOString().slice(2, 10).replace(/-/g, '');
-  if (canonicalDate !== yymmdd) return { ticker: null, expiration: null, type: null, strike: null };
-  return {
-    ticker: ticker.trim().toUpperCase(),
-    expiration: Math.floor(expirationMs / 1_000),
-    type: type as 'C' | 'P',
-    strike: Number(strikeRaw) / 1_000,
-  };
 }
 
 export function parseYahooOptionSymbol(symbol: string | null | undefined): { expiration: number | null; type: 'C' | 'P' | null; strike: number | null } {

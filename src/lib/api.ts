@@ -123,6 +123,8 @@ function withRequestProvenance(data: OptionsChainData, cacheKey: string, meta: {
   return {
     ...data,
     chainMeta: {
+      providerSymbol: data.chainMeta?.providerSymbol,
+      providerConfirmedEmpty: data.chainMeta?.providerConfirmedEmpty,
       ticker: data.chainMeta?.ticker ?? cacheKey.split('_')[2] ?? '',
       requestedExpiration: data.chainMeta?.requestedExpiration ?? null,
       returnedExpiration: data.chainMeta?.returnedExpiration ?? data.chainMeta?.expirationDate ?? null,
@@ -159,7 +161,7 @@ export async function fetchOptions(ticker: string, date?: number, options: Fetch
   const source = options.source ?? 'fetchOptions';
   const fresh = options.fresh === true;
   const mode: RefreshMode = fresh ? 'fresh' : options.refreshMode ?? (options.bypassCache ? 'revalidate' : 'cache-first');
-  const validator = (value: OptionsChainData) => isValidOptionsChain(value, date ?? null);
+  const validator = (value: OptionsChainData) => isValidOptionsChain(value, date ?? null, normalizedTicker);
   const previousCached = peekMarketData({
     key: cacheKey,
     softTtlMs: OPTIONS_SOFT_TTL,
@@ -367,10 +369,10 @@ export interface VolatilityContextData {
 export async function fetchVolatilityContext(ticker: string): Promise<VolatilityContextData> {
   const normalizedTicker = ticker.trim().toUpperCase();
   return cachedRequest(
-    makeCacheKey(['volatility-context', normalizedTicker]),
+    makeCacheKey(['volatility-context-v2', normalizedTicker]),
     60 * 60 * 1000,
     async () => {
-      const res = await fetchObservedMarketData('volatility-context', `${API_BASE}/volatility-context?ticker=${encodeURIComponent(normalizedTicker)}`, undefined, 'fetchVolatilityContext');
+      const res = await fetchObservedMarketData('volatility-context', `${API_BASE}/volatility-context?ticker=${encodeURIComponent(normalizedTicker)}&v=2`, undefined, 'fetchVolatilityContext');
       if (!res.ok) throw new Error(`Failed to fetch volatility context for ${normalizedTicker}`);
       const data = await res.json();
       if (data.error) throw new Error(data.error);
@@ -411,12 +413,12 @@ export async function fetchTickerDetail(
   options: { bypassCache?: boolean; fresh?: boolean; signal?: AbortSignal } = {},
 ): Promise<TickerDetailData> {
   const normalizedTicker = ticker.trim().toUpperCase();
-  const cacheKey = makeCacheKey(['ticker-detail-v1', normalizedTicker, date]);
+  const cacheKey = makeCacheKey(['ticker-detail-v2', normalizedTicker, date]);
   const detailResult = await cachedRequestResult(
     cacheKey,
     5 * 60 * 1000,
     async signal => {
-      let url = `${API_BASE}/ticker-detail?ticker=${encodeURIComponent(normalizedTicker)}&v=2`;
+      let url = `${API_BASE}/ticker-detail?ticker=${encodeURIComponent(normalizedTicker)}&v=3`;
       if (date) url += `&date=${date}`;
       if (options.fresh) url += `&fresh=1&_=${Date.now()}`;
       const response = await fetchObservedMarketData('ticker-detail', url, { ...(options.fresh ? { cache: 'no-store' as RequestCache } : {}), signal }, 'fetchTickerDetail');
@@ -427,6 +429,7 @@ export async function fetchTickerDetail(
         error.code = body.code === 'INVALID_INPUT' || body.code === 'INVALID_SYMBOL' ? body.code : 'PROVIDER_FAILURE';
         throw error;
       }
+      if (body.availability !== 'optionable' && body.availability !== 'no_options') throw new Error('Unverified ticker optionability.');
       const normalizedOptions = normalizeOptionChainData(
         body.options,
         normalizedTicker,
@@ -439,7 +442,7 @@ export async function fetchTickerDetail(
         options: normalizedOptions,
         extendedPrice: body.extendedPrice ?? null,
         volatilityContext: body.volatilityContext ?? null,
-        availability: body.availability === 'no_options' ? 'no_options' : 'optionable',
+        availability: body.availability as TickerDetailAvailability,
       } satisfies TickerDetailData;
     },
     {
@@ -448,14 +451,9 @@ export async function fetchTickerDetail(
       schemaVersion: 2,
       allowStaleOnError: !options.fresh,
       signal: options.signal,
-      validator: value => value?.options != null && (
-        (value.availability === 'optionable' && isValidOptionsChain(value.options, date ?? null))
-        || (value.availability === 'no_options'
-          && value.options.expirations.length === 0
-          && value.options.puts.length === 0
-          && (value.options.chainMeta?.callCount ?? 0) === 0
-          && value.options.currentPrice > 0)
-      ),
+      validator: value => value?.options != null && isValidOptionsChain(value.options, date ?? null, normalizedTicker)
+        && ((value.availability === 'optionable' && value.options.puts.length > 0)
+          || (value.availability === 'no_options' && value.options.puts.length === 0)),
       diagnosticsEndpoint: 'ticker-detail',
       diagnosticsSource: 'fetchTickerDetail',
     },

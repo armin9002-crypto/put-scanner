@@ -1,4 +1,5 @@
 import { normalizeFiniteNumber, normalizePositiveNumber, normalizeProviderTimestampSeconds, readYahooJson, yahooFetch } from './yahoo.js';
+import { yahooDailyChange } from './dailyChange.js';
 
 export async function fetchYahooExtendedPrice(ticker, options = {}) {
   const dailyUrl = `https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=1y`;
@@ -18,9 +19,6 @@ export async function fetchYahooExtendedPrice(ticker, options = {}) {
 
   const meta = result.meta || {};
   const price = normalizePositiveNumber(meta.regularMarketPrice);
-  const previousClose = normalizePositiveNumber(meta.chartPreviousClose ?? meta.previousClose);
-  const change = price != null && previousClose != null ? price - previousClose : null;
-  const changePercent = change != null && previousClose != null ? change / previousClose * 100 : null;
   const closes = (result.indicators?.quote?.[0]?.close || []).map(normalizeFiniteNumber).filter(value => value != null);
 
   const performance = offset => {
@@ -30,13 +28,14 @@ export async function fetchYahooExtendedPrice(ticker, options = {}) {
   const fiftyTwoWeekHigh = normalizePositiveNumber(meta.fiftyTwoWeekHigh) ?? (closes.length ? Math.max(...closes) : null);
 
   let sparkline = [];
+  let intraday;
   if (options.includeSparkline) {
     try {
       const intradayUrl = `https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1m&range=1d`;
       const intradayResponse = await yahooFetch(intradayUrl, { endpoint: 'price', signal: options.signal, timeoutMs: options.timeoutMs, onAttempt: options.onAttempt });
       if (intradayResponse.ok) {
         const intradayData = await readYahooJson(intradayResponse, 'price');
-        const intraday = intradayData?.chart?.result?.[0];
+        intraday = intradayData?.chart?.result?.[0];
         sparkline = (intraday?.indicators?.quote?.[0]?.close || []).map(normalizeFiniteNumber).filter(value => value != null);
       }
     } catch {
@@ -44,10 +43,11 @@ export async function fetchYahooExtendedPrice(ticker, options = {}) {
     }
   }
 
+  const { previousClose, change, changePct } = yahooDailyChange(result, intraday);
   return {
     price,
     change,
-    changePercent,
+    changePercent: changePct,
     fiveDay: performance(6),
     oneMonth: performance(22),
     threeMonth: performance(66),

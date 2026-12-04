@@ -35,12 +35,12 @@ function yahooChain(ticker, expiration = EXPIRATION_ONE, expirationDates = [EXPI
   return {
     optionChain: {
       result: [{
-        quote: { regularMarketPrice: 100 },
+        quote: { symbol: ticker, quoteType: 'ETF', regularMarketPrice: 100 },
         expirationDates,
         options: [{
           expirationDate: expiration,
           puts: Array.from({ length: putCount }, (_, index) => ({
-            contractSymbol: `${ticker}FIXTUREP${index}`,
+            contractSymbol: `${ticker}${new Date(expiration * 1000).toISOString().slice(2, 10).replaceAll('-', '')}P${String((90 + index * 5) * 1000).padStart(8, '0')}`, contractSize: 'REGULAR', currency: 'USD',
             strike: 90 + index * 5,
             lastPrice: 2.2 + index,
             lastTradeDate: 1_799_000_000,
@@ -57,13 +57,13 @@ function yahooChain(ticker, expiration = EXPIRATION_ONE, expirationDates = [EXPI
   };
 }
 
-function yahooNoOptions() {
-  return { optionChain: { result: [{ expirationDates: [], options: [{ expirationDate: null, puts: [], calls: [] }] }] } };
+function yahooNoOptions(ticker) {
+  return { optionChain: { result: [{ underlyingSymbol: ticker, expirationDates: [], options: [{ expirationDate: null, puts: [], calls: [] }] }] } };
 }
 
 function batchPayload(plan, overrides = {}) {
   return {
-    datasetVersion: 4,
+    datasetVersion: 5,
     chunkId: plan.chunkId,
     targetDate: plan.targetDate,
     fetchedAt: Date.now(),
@@ -133,6 +133,22 @@ test('an explicit Screener scan remains runnable on a closed market session', as
   assert.equal(result.initialResults.has('TQQQ'), true);
 });
 
+test('a substituted batch cannot publish contracts, volatility or complete coverage for the requested ticker', async () => {
+  const result = await runScreenerBatchScan({
+    scanId: 'substituted-chain', selectedTickers: ['TQQQ'], expFilter: 'all',
+    fetchBatch: async plan => {
+      const payload = batchPayload(plan);
+      payload.tickers.TQQQ.initial = yahooChain('UPRO');
+      return { payload, meta: networkMeta };
+    },
+  });
+  assert.equal(result.initialResults.has('TQQQ'), false);
+  assert.equal(result.chainsByKey.size, 0);
+  assert.equal(result.ivVsRealizedRangeByTicker.has('TQQQ'), false);
+  assert.deepEqual(result.incompleteTickers, ['TQQQ']);
+  assert.equal(result.coverage.successfulBatches, 0);
+});
+
 test('server batch reuses initial options for realized-vol context, isolates failures, and caps Yahoo concurrency at three', async () => {
   const startedAt = Date.now();
   let active = 0;
@@ -181,7 +197,7 @@ test('authoritative no-options is a successful empty ticker and skips phase-two 
     chunkId: chunk.id,
     fetchOptions: async (ticker, date) => {
       calls.push({ ticker, date });
-      return ticker === 'QQUP' ? yahooNoOptions() : yahooChain(ticker, date ?? EXPIRATION_ONE);
+      return ticker === 'QQUP' ? yahooNoOptions(ticker) : yahooChain(ticker, date ?? EXPIRATION_ONE);
     },
     fetchVolatilityContext: async ticker => { calls.push({ ticker, volatility: true }); return { rangePosition: 40 }; },
   });
@@ -249,7 +265,7 @@ test('expiration discovery covers the full Scanner universe behind one bounded p
 test('expiration discovery accepts no-options as authoritative empty while incomplete remains an error', async () => {
   const dataset = await buildScreenerExpirationDataset({
     fetchOptions: async ticker => {
-      if (ticker === 'QQUP') return yahooNoOptions();
+      if (ticker === 'QQUP') return yahooNoOptions(ticker);
       if (ticker === 'AGQ') return { optionChain: { result: [] } };
       return yahooChain(ticker);
     },
@@ -270,7 +286,7 @@ test('expiration availability preserves per-ticker membership for Scanner filter
     index < 7 ? [oct23, feb19] : index < 12 ? [feb19] : [oct23],
   ]));
   globalThis.fetch = async () => Response.json({
-    datasetVersion: 4,
+    datasetVersion: 5,
     fetchedAt: Date.now(),
     complete: true,
     expirationsByTicker,
@@ -535,7 +551,7 @@ test('Screener row reconstruction preserves pricing, Greeks, yields, filters, an
 
 test('IV-versus-realized-range extraction preserves the audited calculation under truthful names', () => {
   const optionData = yahooChain('TQQQ');
-  assert.equal(currentAtmIvFromOptionData(optionData), 80);
+  assert.equal(currentAtmIvFromOptionData(optionData, 'TQQQ'), 80);
   const closes = Array.from({ length: 60 }, (_, index) => 100 + Math.sin(index / 3) * 4 + index * 0.4);
   const result = calculateIvVsRealizedVolFromCloses(80, closes);
   assert.equal(result.currentIV, 80);

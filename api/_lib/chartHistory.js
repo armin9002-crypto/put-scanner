@@ -87,6 +87,17 @@ export async function fetchYahooChartHistory({ ticker, timeframe, config, endpoi
     }
     return true;
   });
+  // An unreadable distribution date cannot be silently dropped when assessing
+  // the option deliverable. The ordinary chart can still display its prices.
+  const corporateActionEvidenceComplete = splitEvidenceComplete && ['ETF', 'EQUITY'].includes(meta.instrumentType)
+    && closes.every(price => typeof price === 'number' && Number.isFinite(price) && price > 0)
+    && ['dividends', 'capitalGains'].every(kind => {
+      const events = result.events?.[kind];
+      return events === undefined || (record(events) && Object.entries(events).every(([key, event]) => {
+        const timestamp = normalizeTimestampSeconds(event?.date);
+        return timestamp != null && timestamp === normalizeTimestampSeconds(key);
+      }));
+    });
   return {
     ticker,
     // Kept separately from the requested ticker so consumers that require an
@@ -97,6 +108,7 @@ export async function fetchYahooChartHistory({ ticker, timeframe, config, endpoi
     points,
     corporateActions,
     splitEvidenceComplete,
+    corporateActionEvidenceComplete,
     previousClose: normalizeFiniteNumber(meta.chartPreviousClose) ?? normalizeFiniteNumber(meta.previousClose) ?? null,
     latestPrice: normalizeFiniteNumber(meta.regularMarketPrice) ?? points.at(-1)?.price ?? null,
     providerMarketTime: normalizeProviderTimestampSeconds(meta.regularMarketTime),

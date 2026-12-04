@@ -21,7 +21,7 @@ const near = (actual, expected, message) => {
   assert.ok(Number.isFinite(actual), `${message}: ${actual} is not finite`);
   assert.ok(Math.abs(actual - expected) < 1e-10, `${message}: ${actual} != ${expected}`);
 };
-const base = { strike: 50.125, bid: 1.21, ask: 1.39, lastPrice: 1.28, lastTradeDate: Date.parse(AS_OF) / 1000, delta: -0.23456789, impliedVolatility: 0.61234567, volume: 12, openInterest: 100 };
+const base = { contractSymbol: 'TST261016P00050125', currency: 'USD', contractSize: 'REGULAR', strike: 50.125, bid: 1.21, ask: 1.39, lastPrice: 1.28, lastTradeDate: Date.parse(AS_OF) / 1000, delta: -0.23456789, impliedVolatility: 0.61234567, volume: 12, openInterest: 100 };
 // A-H: each fixture traverses provider normalization, actual Screener and Watchlist
 // consumers, Drawer selection, and Recommendations pricing without acquisition.
 const matrix = [
@@ -40,7 +40,7 @@ for (const [name, overrides, asOf = AS_OF] of matrix) {
     t.mock.timers.enable({ apis: ['Date'], now: new Date(asOf) });
     const raw = { ...base, ...overrides };
     const chain = normalizeOptionChainData({ optionChain: { result: [{
-      quote: { regularMarketPrice: 57.12345678 }, expirationDates: [EXP],
+      quote: { symbol: 'TST', quoteType: 'EQUITY', regularMarketPrice: 57.12345678 }, expirationDates: [EXP],
       options: [{ expirationDate: EXP, puts: [raw], calls: [] }],
     }] } }, 'TST', EXP, 'fixture', 'network', null);
     const before = structuredClone(chain);

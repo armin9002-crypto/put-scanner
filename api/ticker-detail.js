@@ -42,12 +42,12 @@ export default async function handler(req, res) {
       });
     }
 
+    const inspection = inspectYahooOptionData(options, ticker, date);
+    if (inspection.status === 'incomplete') throw new Error(`Yahoo returned an incomplete option chain for ${ticker}`);
     const [extendedPrice, volatilityContext] = await Promise.all([
       extendedPromise,
       fetchYahooVolatilityContext(ticker, { optionData: options, onAttempt, signal: observation.signal }).catch(() => null),
     ]);
-    const inspection = inspectYahooOptionData(options, date);
-    if (inspection.status === 'incomplete') throw new Error(`Yahoo returned an incomplete option chain for ${ticker}`);
     const availability = inspection.status;
     const cacheControl = fresh || availability === 'no_options' ? 'no-store' : 'public, s-maxage=300, stale-while-revalidate=900';
     res.setHeader('Cache-Control', cacheControl);

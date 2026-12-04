@@ -93,8 +93,8 @@ interface CachedScannerExpirations {
   updatedAt: string;
 }
 
-const SNAPSHOT_CACHE_KEY = 'scanner_option_snapshots_v2';
-const EXPIRATION_CACHE_KEY = 'scanner_option_expirations_v1';
+const SNAPSHOT_CACHE_KEY = 'scanner_option_snapshots_v3';
+const EXPIRATION_CACHE_KEY = 'scanner_option_expirations_v2';
 const DIAGNOSTIC_CACHE_KEY = 'scanner_option_snapshot_diagnostics_v2';
 export const SCANNER_OPTION_SNAPSHOT_TTL = 8 * 60 * 60 * 1000;
 export const SCANNER_OPTION_SNAPSHOT_HARD_TTL = 24 * 60 * 60 * 1000;

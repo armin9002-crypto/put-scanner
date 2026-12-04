@@ -27,7 +27,7 @@ import {
 } from './optionAvailability.ts';
 import { isUsEquityRegularSession } from './usMarketCalendar.ts';
 
-const SCREENER_DATASET_VERSION = 4;
+const SCREENER_DATASET_VERSION = 5;
 const BATCH_SOFT_TTL_MS = 5 * 60 * 1_000;
 const BATCH_HARD_TTL_MS = 45 * 60 * 1_000;
 const EXPIRATION_SOFT_TTL_MS = 2 * 60 * 60 * 1_000;
@@ -432,10 +432,21 @@ export async function runScreenerBatchScan(options: {
       circuitBreakerRejections: payload.diagnostics.circuitBreakerRejections,
     });
     payload.errors.forEach(error => errors.push({ batchId: plan.chunkId, ticker: error.ticker, message: error.message }));
+    function rejectChainIdentity(ticker: string) {
+      failedBatchIds.add(plan.chunkId);
+      successfulBatchIds.delete(plan.chunkId);
+      incompleteTickers.add(ticker);
+      errors.push({ batchId: plan.chunkId, ticker, message: 'Could not verify the returned option chain identity.' });
+    }
     Object.values(payload.tickers).forEach(tickerPayload => {
       const ticker = tickerPayload.ticker.trim().toUpperCase();
       if (!selected.has(ticker)) return;
       const initial = normalizeBatchChain(tickerPayload.initial, ticker, undefined, meta);
+      if ((!initial.puts.length && !initial.chainMeta?.providerConfirmedEmpty)
+        || initial.chainMeta?.returnedExpiration !== tickerPayload.initialExpiration) {
+        rejectChainIdentity(ticker);
+        return;
+      }
       initialResults.set(ticker, initial);
       primeOptionsChainCache(ticker, undefined, initial);
       const selectedExpirations = Array.isArray(tickerPayload.selectedExpirationDates)
@@ -458,6 +469,10 @@ export async function runScreenerBatchScan(options: {
         const date = Number(rawDate);
         if (!Number.isInteger(date) || date <= 0) return;
         const chain = normalizeBatchChain(rawChain, ticker, date, meta);
+        if (!chain.puts.length || chain.chainMeta?.expirationEvidence !== 'match') {
+          rejectChainIdentity(ticker);
+          return;
+        }
         chainsByKey.set(canonicalOptionChainKey(ticker, date), chain);
         primeOptionsChainCache(ticker, date, chain);
       });

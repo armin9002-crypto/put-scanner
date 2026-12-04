@@ -1,3 +1,5 @@
+import { verifiedYahooOptionInstrument, isShareOptionInstrument, isStandardYahooPut, isExplicitEmptyYahooChain } from '../../shared/yahooOptionIdentity.js';
+
 export const YAHOO_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
 const SESSION_TTL_MS = 10 * 60 * 1000;
@@ -29,25 +31,19 @@ export function normalizeTimestampSeconds(value) {
   return Math.round(numeric > 10_000_000_000 ? numeric / 1000 : numeric);
 }
 
-export function inspectYahooOptionData(data, requestedDate = null) {
+export function inspectYahooOptionData(data, ticker, requestedDate = null) {
   const result = data?.optionChain?.result?.[0];
-  if (!result) return { status: 'incomplete', expirationDates: [], returnedExpiration: null, putCount: 0 };
+  const incomplete = { status: 'incomplete', expirationDates: [], returnedExpiration: null, putCount: 0 };
+  if (!verifiedYahooOptionInstrument(result, ticker)) return incomplete;
+  if (requestedDate == null && isExplicitEmptyYahooChain(result)) return { ...incomplete, status: 'no_options' };
+  const chain = result.options?.[0];
+  const returnedExpiration = normalizeTimestampSeconds(chain?.expirationDate);
+  if (!isShareOptionInstrument(result) || !returnedExpiration || (requestedDate != null && requestedDate !== returnedExpiration)
+    || !Array.isArray(chain.puts)) return incomplete;
+  const putCount = chain.puts.filter(put => isStandardYahooPut(put, ticker, returnedExpiration)).length;
+  if (!putCount) return incomplete;
   const expirationDates = [...new Set((result.expirationDates ?? []).map(normalizeTimestampSeconds).filter(value => value != null))];
-  const returnedExpiration = normalizeTimestampSeconds(result.options?.[0]?.expirationDate);
-  const puts = Array.isArray(result.options?.[0]?.puts) ? result.options[0].puts : [];
-  if (requestedDate != null && requestedDate !== returnedExpiration) {
-    return { status: 'incomplete', expirationDates, returnedExpiration, putCount: puts.length };
-  }
-  if (puts.length > 0) return { status: 'optionable', expirationDates, returnedExpiration, putCount: puts.length };
-  // Missing/malformed fields are not an authoritative empty chain. In particular,
-  // a quote-only partial result must not become a cacheable no-options response.
-  const explicitlyEmpty = Array.isArray(result.expirationDates) && result.expirationDates.length === 0
-    && Array.isArray(result.options) && result.options.every(chain => chain != null
-      && chain.expirationDate == null
-      && Array.isArray(chain.puts) && chain.puts.length === 0
-      && Array.isArray(chain.calls) && chain.calls.length === 0);
-  if (requestedDate == null && explicitlyEmpty) return { status: 'no_options', expirationDates, returnedExpiration, putCount: 0 };
-  return { status: 'incomplete', expirationDates, returnedExpiration, putCount: 0 };
+  return { status: 'optionable', expirationDates, returnedExpiration, putCount };
 }
 
 // Provider event timestamps are advisory: reject malformed, pre-2000, or implausibly future values.

@@ -27,6 +27,8 @@ export interface ChartCorporateAction {
 
 export interface ChartHistoryResponse {
   ticker: string;
+  providerSymbol?: string | null;
+  corporateActionEvidenceComplete?: boolean;
   displayTicker: string;
   timeframe: ChartTimeframe;
   points: ChartPoint[];
@@ -209,7 +211,9 @@ function findReusableHistory(ticker: string, timeframe: ChartTimeframe): ChartHi
   return null;
 }
 
-export function findCachedDailyHistoryForDates(ticker: string, dates: string[]): ChartHistoryResponse | null {
+export function findCachedDailyHistoryForDates(
+  ticker: string, dates: string[], qualifies?: (history: ChartHistoryResponse) => boolean,
+): ChartHistoryResponse | null {
   const normalizedTicker = ticker.trim().toUpperCase();
   const targets = [...new Set(dates.filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date)))];
   if (targets.length === 0) return null;
@@ -223,6 +227,10 @@ export function findCachedDailyHistoryForDates(ticker: string, dates: string[]):
       validator: data => isValidChartHistory(data, timeframe) && data.metadata?.interval === '1d',
     });
     if (!cached || cached.meta.freshness === 'expired') continue;
+    if (qualifies) {
+      if (qualifies(cached.data)) return { ...cached.data, freshness: cached.meta.freshness, staleFallbackUsed: false };
+      continue;
+    }
     const pointDates = [...(cached.data.ytdPreYearPoints ?? []), ...cached.data.points]
       .map(point => point.date.slice(0, 10))
       .sort();

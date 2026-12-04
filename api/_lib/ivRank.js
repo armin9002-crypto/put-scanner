@@ -1,3 +1,4 @@
+import { isShareOptionInstrument, isStandardYahooPut, verifiedYahooOptionInstrument } from '../../shared/yahooOptionIdentity.js';
 import {
   fetchYahooOptions,
   getYahooSession,
@@ -7,15 +8,16 @@ import {
   yahooFetch,
 } from './yahoo.js';
 
-export function currentAtmIvFromOptionData(optionData) {
+export function currentAtmIvFromOptionData(optionData, ticker) {
   const result = optionData?.optionChain?.result?.[0];
-  if (!result) return null;
+  if (!verifiedYahooOptionInstrument(result, ticker) || !isShareOptionInstrument(result)) return null;
   const currentPrice = normalizePositiveNumber(result.quote?.regularMarketPrice);
   const puts = Array.isArray(result.options?.[0]?.puts) ? result.options[0].puts : [];
   let atmIV = null;
   let minDistance = Infinity;
   if (currentPrice != null) {
     for (const put of puts) {
+      if (!isStandardYahooPut(put, ticker, result.options[0].expirationDate)) continue;
       const strike = normalizePositiveNumber(put.strike);
       const rawIv = normalizePositiveNumber(put.impliedVolatility);
       if (strike == null || rawIv == null) continue;
@@ -67,7 +69,7 @@ function emptyVolatilityContext(currentIV) {
 
 export async function fetchYahooVolatilityContext(ticker, options = {}) {
   const optionData = options.optionData ?? await fetchYahooOptions(ticker, null, options);
-  const atmIV = currentAtmIvFromOptionData(optionData);
+  const atmIV = currentAtmIvFromOptionData(optionData, ticker);
   if (atmIV == null) return emptyVolatilityContext(null);
 
   const session = await getYahooSession(ticker, false, { onAttempt: options.onAttempt, timeoutMs: options.timeoutMs, signal: options.signal });

@@ -42,11 +42,11 @@ test('canonical timestamps normalize seconds, milliseconds, ISO values and fail 
 
 test('Yahoo provider market time is retained as underlying provenance, never per-contract quote time', () => {
   const providerMs = Date.parse('2026-08-28T15:00:00.000Z');
-  const value = normalizeOptionChainData({ optionChain: { result: [{ quote: { regularMarketPrice: 65, regularMarketTime: Math.floor(providerMs / 1000) }, expirationDates: [], options: [{ puts: [{ strike: 50, lastPrice: 1, bid: 0, ask: 1, lastTradeDate: Math.floor((providerMs - 86_400_000) / 1000) }], calls: [] }] }] } }, 'TQQQ', undefined, 'test', 'network', null);
+  const value = normalizeOptionChainData({ optionChain: { result: [{ quote: { symbol: 'TQQQ', quoteType: 'ETF', regularMarketPrice: 65, regularMarketTime: Math.floor(providerMs / 1000) }, expirationDates: [], options: [{ expirationDate: 1792108800, puts: [{ contractSymbol: 'TQQQ261016P00050000', currency: 'USD', contractSize: 'REGULAR', strike: 50, lastPrice: 1, bid: 0, ask: 1, lastTradeDate: Math.floor((providerMs - 86_400_000) / 1000) }], calls: [] }] }] } }, 'TQQQ', undefined, 'test', 'network', null);
   assert.equal(value.chainMeta?.providerMarketTime, Math.floor(providerMs / 1000));
   assert.equal(value.chainMeta?.timestampSource, 'provider_market_time');
   assert.equal('providerQuoteAt' in value.puts[0], false);
-  const invalid = normalizeOptionChainData({ optionChain: { result: [{ quote: { regularMarketPrice: 65, regularMarketTime: Math.floor((Date.now() + 86_400_000) / 1000) }, expirationDates: [], options: [{ puts: [{ strike: 50 }], calls: [] }] }] } }, 'TQQQ', undefined, 'test', 'network', null);
+  const invalid = normalizeOptionChainData({ optionChain: { result: [{ quote: { symbol: 'TQQQ', quoteType: 'ETF', regularMarketPrice: 65, regularMarketTime: Math.floor((Date.now() + 86_400_000) / 1000) }, expirationDates: [], options: [{ expirationDate: 1792108800, puts: [{ contractSymbol: 'TQQQ261016P00050000', currency: 'USD', contractSize: 'REGULAR', strike: 50 }], calls: [] }] }] } }, 'TQQQ', undefined, 'test', 'network', null);
   assert.equal(invalid.chainMeta?.providerMarketTime, null);
 });
 
@@ -58,7 +58,8 @@ test('local equity calendar covers weekends, federal closures, Good Friday, June
   assert.equal(isUsEquityMarketHoliday('2024-06-19'), true); // Juneteenth
   assert.equal(isUsEquityMarketHoliday('2021-06-19'), false); // not a regular closure before 2022
   assert.equal(isUsEquityMarketHoliday('2021-07-05'), true); // Independence observed Monday
-  assert.equal(isUsEquityMarketHoliday('2021-12-31'), true); // New Year's Day 2022 observed
+  assert.equal(isUsEquityMarketHoliday('2021-12-31'), false); // New Year's Day 2022 fell on Saturday
+  assert.equal(isUsEquityMarketHoliday('2025-01-09'), true);
   assert.equal(isUsEquityMarketHoliday('2024-11-28'), true); // Thanksgiving
   assert.equal(isUsEquityMarketHoliday('2024-12-25'), true); // Christmas
   assert.equal(usEquityMarketHolidayDates(2026).has('2026-11-26'), true);

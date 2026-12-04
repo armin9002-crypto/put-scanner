@@ -53,9 +53,9 @@ function optionChain(ticker: string, expiration = EXPIRATION, putCount = 2, over
     return dirty ? { ...contract, bid: dirty[0], ask: dirty[1], lastPrice: dirty[0], lastTradeDate: 1_788_364_800 } : contract;
   });
   return { optionChain: { result: [{
-    quote: { symbol: ticker, regularMarketPrice: 100, regularMarketChange: 1.25, regularMarketChangePercent: 1.27 },
+    quote: { symbol: ticker, quoteType: 'ETF', regularMarketPrice: 100, regularMarketChange: 1.25, regularMarketChangePercent: 1.27 },
     expirationDates: [NEAR_EXPIRATION, EXPIRATION, SECOND_EXPIRATION],
-    options: [{ expirationDate: expiration, puts }],
+    options: [{ expirationDate: expiration, puts: puts.map(put => ({ ...put, contractSize: 'REGULAR', currency: 'USD' })) }],
   }], error: null } };
 }
 
@@ -135,7 +135,7 @@ export async function installDeterministicMarketApi(page: Page, options: MarketF
       // Stamp acquisition at response time on the test's browser clock, including
       // when Playwright freezes it. A fixed future date invalidates real trust gates.
       const fetchedAt = options.expirationFetchedAt ?? await page.evaluate(() => Date.now());
-      return json(route, { datasetVersion: 4, fetchedAt, complete: true, expirationsByTicker: options.expirationsByTicker ?? Object.fromEntries(SCREENER_CHUNKS.flatMap(chunk => chunk.tickers).map(ticker => [ticker, [NEAR_EXPIRATION, EXPIRATION, SECOND_EXPIRATION]])), errors: [], diagnostics: { upstreamRequests: 42, maxObservedConcurrency: 3, circuitBreakerRejections: 0 } }, 200, { 'X-PutScanner-Upstream-Requests': '42' });
+      return json(route, { datasetVersion: 5, fetchedAt, complete: true, expirationsByTicker: options.expirationsByTicker ?? Object.fromEntries(SCREENER_CHUNKS.flatMap(chunk => chunk.tickers).map(ticker => [ticker, [NEAR_EXPIRATION, EXPIRATION, SECOND_EXPIRATION]])), errors: [], diagnostics: { upstreamRequests: 42, maxObservedConcurrency: 3, circuitBreakerRejections: 0 } }, 200, { 'X-PutScanner-Upstream-Requests': '42' });
     }
     if (endpoint === 'screener-batch') {
       const chunkId = Number(url.searchParams.get('chunk'));
@@ -145,7 +145,7 @@ export async function installDeterministicMarketApi(page: Page, options: MarketF
       counts.set(attemptKey, attempt);
       if (options.failScreenerChunkOnce === chunkId && attempt === 1) return json(route, { error: 'E2E temporary batch failure' }, 503);
       const tickers = Object.fromEntries(chunk.tickers.map(ticker => [ticker, { ticker, expirationDates: [NEAR_EXPIRATION, EXPIRATION, SECOND_EXPIRATION], initialExpiration: NEAR_EXPIRATION, initial: optionChain(ticker, NEAR_EXPIRATION, options.optionCount, options), additionalChains: { [EXPIRATION]: optionChain(ticker, EXPIRATION, options.optionCount, options), [SECOND_EXPIRATION]: optionChain(ticker, SECOND_EXPIRATION, options.optionCount, options) }, ivVsRealizedRange: 50 }]));
-      return json(route, { datasetVersion: 4, chunkId, targetDate: null, fetchedAt: 1_798_000_000_000, complete: true, tickers, errors: [], diagnostics: { plannedEtfs: 3, plannedOptionChains: 9, uniqueChains: 9, upstreamRequests: 9, maxObservedConcurrency: 3, circuitBreakerRejections: 0, elapsedMs: 5 } }, 200, { 'X-PutScanner-Upstream-Requests': '9' });
+      return json(route, { datasetVersion: 5, chunkId, targetDate: null, fetchedAt: 1_798_000_000_000, complete: true, tickers, errors: [], diagnostics: { plannedEtfs: 3, plannedOptionChains: 9, uniqueChains: 9, upstreamRequests: 9, maxObservedConcurrency: 3, circuitBreakerRejections: 0, elapsedMs: 5 } }, 200, { 'X-PutScanner-Upstream-Requests': '9' });
     }
     if (endpoint === 'etf-pulse') {
       const histories = Object.fromEntries(ETF_PULSE_TICKERS.map(ticker => [ticker, chart(ticker)]));

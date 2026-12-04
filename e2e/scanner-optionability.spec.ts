@@ -18,7 +18,7 @@ async function setup(page: Page, delayDiscovery = false) {
   await page.route('**/api/screener-expirations**', async route => {
     if (delayDiscovery) await gate;
     await route.fulfill({ json: {
-      datasetVersion: 4, fetchedAt: NOW.getTime(), complete: false,
+      datasetVersion: 5, fetchedAt: NOW.getTime(), complete: false,
       expirationsByTicker: { TQQQ: [FUTURE], UPRO: [OTHER], ...(qqUpPositive ? { QQUP: [FUTURE] } : { QQUP: [] }) },
       errors: [{ ticker: 'SOXL', message: 'fixture incomplete response' }],
       diagnostics: { upstreamRequests: 84, maxObservedConcurrency: 3, circuitBreakerRejections: 0 },
@@ -49,8 +49,8 @@ test('cold load hides unconfirmed cards; all and exact scopes show confirmed mem
   await select.selectOption('all');
   fixture.makePositive();
   await page.evaluate(() => {
-    sessionStorage.removeItem('screener_expirations_v4');
-    localStorage.removeItem('screener_expirations_v4');
+    sessionStorage.removeItem('screener_expirations_v5');
+    localStorage.removeItem('screener_expirations_v5');
   });
   await page.reload({ waitUntil: 'domcontentloaded' });
   await expect(page.locator('a[href^="/options/QQUP"]')).toBeVisible();
@@ -84,7 +84,7 @@ test('empty browser storage bootstraps a retained Friday dataset on a closed Sun
   await page.route('**/api/screener-expirations**', async route => {
     expirationRequests += 1;
     await route.fulfill({ json: {
-      datasetVersion: 4,
+      datasetVersion: 5,
       fetchedAt: friday.getTime(),
       complete: true,
       expirationsByTicker: Object.fromEntries(SCREENER_CHUNKS.flatMap(chunk => chunk.tickers).map(ticker => [ticker, [pastExpiration, futureExpiration]])),
@@ -117,7 +117,7 @@ test('continuously open Scanner reacquires once at the next regular session and 
     expirationRequests += 1;
     const mondayRefresh = expirationRequests > 1;
     await route.fulfill({ json: {
-      datasetVersion: 4,
+      datasetVersion: 5,
       fetchedAt: (mondayRefresh ? mondayOpen : friday).getTime(),
       complete: false,
       expirationsByTicker: mondayRefresh ? { TQQQ: [], UPRO: [future] } : { TQQQ: [future] },
@@ -164,7 +164,7 @@ test('continuously open Scanner retains Friday positive evidence when Monday rev
       return;
     }
     await route.fulfill({ json: {
-      datasetVersion: 4,
+      datasetVersion: 5,
       fetchedAt: friday.getTime(),
       complete: false,
       expirationsByTicker: { TQQQ: [future], QQUP: [] },

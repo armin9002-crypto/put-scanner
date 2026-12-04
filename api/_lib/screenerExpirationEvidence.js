@@ -1,7 +1,7 @@
 import { SCREENER_TICKERS } from '../../shared/screenerUniverse.js';
 import { calendarDateIso, calendarDaysBetween, usMarketDateIso } from '../../shared/marketDate.js';
 
-export const SCREENER_EXPIRATION_EVIDENCE_CACHE_KEY = 'screener_expiration_availability_lkg_v4';
+export const SCREENER_EXPIRATION_EVIDENCE_CACHE_KEY = 'screener_expiration_availability_lkg_v5';
 export const SCREENER_EXPIRATION_EVIDENCE_CACHE_TTL_SECONDS = 14 * 24 * 60 * 60;
 
 function normalizedExpirationMap(value) {
@@ -18,7 +18,7 @@ function normalizedExpirationMap(value) {
 
 /** Only a complete, error-free response for the entire master universe is trusted. */
 export function isStructurallyCompleteExpirationDataset(value) {
-  if (!value || typeof value !== 'object' || value.datasetVersion !== 4 || value.complete !== true || !Number.isFinite(value.fetchedAt)
+  if (!value || typeof value !== 'object' || value.datasetVersion !== 5 || value.complete !== true || !Number.isFinite(value.fetchedAt)
     || !Array.isArray(value.errors) || value.errors.length > 0) return false;
   const expirationsByTicker = normalizedExpirationMap(value.expirationsByTicker);
   if (!expirationsByTicker || Object.keys(expirationsByTicker).length !== SCREENER_TICKERS.length) return false;

@@ -491,7 +491,7 @@ globalThis.fetch = async url => {
   if (String(url).includes('finance.yahoo.com/quote/')) {
     return new Response('{"crumb":"session-crumb"}', { status: 200, headers: { 'set-cookie': 'B=session; Path=/' } });
   }
-  return Response.json({ optionChain: { result: [{ quote: { regularMarketPrice: 100 }, expirationDates: [], options: [] }] } });
+  return Response.json({ optionChain: { result: [{ quote: { symbol: new URL(url).pathname.split('/').pop(), regularMarketPrice: 100 }, expirationDates: [], options: [] }] } });
 };
 const firstOptionsResponse = makeApiResponse();
 const secondOptionsResponse = makeApiResponse();

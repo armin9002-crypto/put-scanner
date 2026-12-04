@@ -118,7 +118,7 @@ const injectedFixture = `(() => {
   const shortest = ${shortestTimestamp};
   const requested = ${requestedTimestamp};
   const expirations = [shortest, requested];
-  localStorage.setItem('scanner_option_expirations_v1', JSON.stringify({
+  localStorage.setItem('scanner_option_expirations_v2', JSON.stringify({
     TQQQ: { dates: expirations, updatedAt: new Date().toISOString() }
   }));
   localStorage.setItem('put_scanner_portfolio_trades', JSON.stringify([{
@@ -145,9 +145,9 @@ const injectedFixture = `(() => {
     const selected = expirations.includes(date) ? date : shortest;
     const iso = new Date(selected * 1000).toISOString().slice(2, 10).replaceAll('-', '');
     return { optionChain: { result: [{
-      quote: { regularMarketPrice: 62 }, expirationDates: expirations,
+      quote: { symbol: 'TQQQ', quoteType: 'ETF', regularMarketPrice: 62 }, expirationDates: expirations,
       options: [{ expirationDate: selected, calls: [], puts: [{
-        contractSymbol: 'TQQQ' + iso + 'P00050000', strike: 50, lastPrice: 0.85,
+        currency: 'USD', contractSize: 'REGULAR', contractSymbol: 'TQQQ' + iso + 'P00050000', strike: 50, lastPrice: 0.85,
         bid: 0.8, ask: 0.9, impliedVolatility: 0.4, volume: 50, openInterest: 500,
         lastTradeDate: Math.floor(Date.now() / 1000)
       }] }]

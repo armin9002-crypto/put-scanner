@@ -227,6 +227,14 @@ test('Yahoo range and split event evidence are validated before projecting a sha
   assert.equal((await read()).splitEvidenceComplete, false);
   provider.events = { splits: null };
   assert.equal((await read()).splitEvidenceComplete, false);
+  meta.instrumentType = 'ETF';
+  const expirationQuery = { ...query, mode: 'expiration-basis' };
+  delete provider.events;
+  assert.equal((await request(chartHistory, expirationQuery)).corporateActionEvidenceComplete, true);
+  for (const events of [{ splits: null }, { dividends: { [ts]: { amount: 1 } } }, { capitalGains: [] }]) {
+    provider.events = events;
+    assert.equal((await request(chartHistory, expirationQuery)).corporateActionEvidenceComplete, false);
+  }
   meta.currency = 'CAD';
   assert.equal((await request(prices, { tickers: 'SOXL' })).SOXL.priceObservedAt, null);
 });

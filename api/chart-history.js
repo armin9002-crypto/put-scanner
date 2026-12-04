@@ -110,15 +110,16 @@ export default async function handler(req, res) {
   const start = parseDateOnly(req.query.start);
   const end = parseDateOnly(req.query.end);
   const assignmentBasis = mode === 'assignment-basis';
-  if (assignmentBasis && (!start || !end || end <= start || end - start > 366 * 100 * 86400
+  const verifyingBasis = assignmentBasis || mode === 'expiration-basis';
+  if (verifyingBasis && (!start || !end || end <= start || end - start > 366 * 100 * 86400
     || isoDateFromSeconds(start) !== req.query.start || isoDateFromSeconds(end) !== req.query.end)) {
-    return res.status(400).json({ error: 'Assignment basis requires an explicit date range.' });
+    return res.status(400).json({ error: 'Basis verification requires an explicit date range.' });
   }
   const hasDateRange = start != null && end != null && end > start;
   const config = hasDateRange
     ? {
       interval: '1d',
-      maxPoints: assignmentBasis ? 36600 : 10000,
+      maxPoints: verifyingBasis ? 36600 : 10000,
       cacheControl: 'public, s-maxage=86400, stale-while-revalidate=604800',
       period1: start,
       period2: end,
@@ -139,7 +140,7 @@ export default async function handler(req, res) {
 
   try {
     const body = await fetchYahooChartHistory({ ticker, timeframe, config, signal: observation.signal });
-    if (assignmentBasis) config.cacheControl = 'private, no-store';
+    if (verifyingBasis) config.cacheControl = 'private, no-store';
     res.setHeader('Cache-Control', config.cacheControl);
     res.setHeader('X-PutScanner-Cache-Strategy', config.cacheControl);
     return res.status(200).json(assignmentBasis

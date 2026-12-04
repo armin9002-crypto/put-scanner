@@ -1,3 +1,4 @@
+import { yahooOptionRootMatches } from '../../shared/yahooOptionIdentity.js';
 import { calculateDte, calculateMoneyness, calculateYieldPercent, isFiniteNumber, sanitizePositive } from './optionMetrics.ts';
 import { evidenceFreshnessFromChainMeta } from './evidence.ts';
 import { getOptionChainExpirationEvidence } from './optionExpiryNavigation.ts';
@@ -30,7 +31,7 @@ function findExactWatchlistPut(item: WatchlistItem, optData: OptionsChainData) {
     if (serializeExactOptionContractStrike(candidate.strike) !== strike) return false;
     if (!candidate.contractSymbol) return true;
     const identity = parseYahooOptionContractIdentity(candidate.contractSymbol);
-    return identity.ticker === ticker
+    return yahooOptionRootMatches(ticker, identity.ticker)
       && identity.type === 'P'
       && identity.expiration === item.expiryTimestamp
       && identity.strike != null

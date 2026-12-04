@@ -1,24 +1,15 @@
-import { cachedRequest, makeCacheKey } from './dataCache.ts';
+import { requestMarketData } from './marketDataRequest.ts';
+import { coversUsEquitySessions, usEquitySessionOnOrBefore, usMarketDateIso } from './usMarketCalendar.ts';
 import { calculateDte, isFiniteNumber } from './optionMetrics.ts';
 import { calculatePremiumCollected } from './portfolioMetrics.ts';
 import type { PortfolioResolutionSource, PortfolioTrade } from './portfolioStorage';
 import { findCachedDailyHistoryForDates, type ChartCorporateAction, type ChartHistoryResponse } from './chartHistory.ts';
+import { sameYahooInstrument } from '../../shared/yahooOptionIdentity.js';
 import { mapWithConcurrency } from '../../shared/concurrency.js';
 import { fetchObservedMarketData } from './requestDiagnostics.ts';
 
-interface HistoricalClosePoint {
-  timestamp: number;
-  date: string;
-  price: number;
-}
-
-interface HistoricalCloseResponse {
-  ticker: string;
-  timeframe: 'custom';
-  points: HistoricalClosePoint[];
-  corporateActions: ChartCorporateAction[];
-  fetchedAt: number;
-}
+type ExpirationHistory = Pick<ChartHistoryResponse, 'ticker' | 'providerSymbol' | 'points' | 'corporateActions'
+  | 'corporateActionEvidenceComplete' | 'fetchedAt' | 'metadata'>;
 
 export interface ExpirationCloseResult {
   closePrice: number;
@@ -37,21 +28,15 @@ export function selectExpirationClose(
   points: Array<{ timestamp: number; date: string; price: number }>,
   expirationDate: string,
 ): ExpirationCloseResult | null {
-  const candidates = points
-    .map(point => ({ date: toIsoDate(point.date) ?? toIsoDate(point.timestamp), close: point.price }))
-    .filter((point): point is { date: string; close: number } => point.date != null && isFiniteNumber(point.close))
-    .filter(point => point.date <= expirationDate)
-    .sort((a, b) => b.date.localeCompare(a.date));
-  const selected = candidates.find(point => point.date === expirationDate) ?? candidates[0];
-  return selected ? {
-    closePrice: selected.close,
-    closeDate: selected.date,
-    warning: selected.date === expirationDate ? undefined : PRIOR_CLOSE_WARNING,
+  const session = usEquitySessionOnOrBefore(expirationDate);
+  const selected = session && points.find(point => point.date.slice(0, 10) === session);
+  return selected && isFiniteNumber(selected.price) && selected.price > 0 ? {
+    closePrice: selected.price,
+    closeDate: session,
+    warning: session === expirationDate ? undefined : 'Used prior trading-day close for a nontrading expiration date.',
   } : null;
 }
 
-const EXPIRATION_CLOSE_TTL = 3650 * 24 * 60 * 60 * 1000;
-const PRIOR_CLOSE_WARNING = 'Used nearest prior trading-day close because exact expiration close was unavailable';
 const UNVERIFIED_BASIS_WARNING = 'Expiration economics remain pending because the option strike and historical underlying close could not be verified on the same corporate-action basis.';
 
 export function assessExpirationCorporateActionBasis(
@@ -78,7 +63,7 @@ function parseIsoDateUtc(value: string | null | undefined): number | null {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const [year, month, day] = value.split('-').map(Number);
   const timestamp = Date.UTC(year, month - 1, day);
-  return Number.isFinite(timestamp) ? timestamp : null;
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === value ? timestamp : null;
 }
 
 function addDaysIso(value: string, days: number): string {
@@ -93,28 +78,70 @@ function toIsoDate(value: string | number): string | null {
   return new Date(timestamp).toISOString().split('T')[0];
 }
 
-function isValidHistory(value: unknown): value is HistoricalCloseResponse {
-  if (!value || typeof value !== 'object') return false;
-  const data = value as HistoricalCloseResponse;
-  return (
-    data.timeframe === 'custom' &&
-    typeof data.ticker === 'string' &&
-    typeof data.fetchedAt === 'number' &&
-    Array.isArray(data.corporateActions) &&
-    data.corporateActions.every(action =>
-      action &&
-      (action.type === 'split' || action.type === 'dividend' || action.type === 'capital_gain') &&
-      Number.isFinite(action.timestamp) &&
-      typeof action.date === 'string'
-    ) &&
-    Array.isArray(data.points) &&
-    data.points.every(point =>
-      point &&
-      Number.isFinite(point.timestamp) &&
-      typeof point.date === 'string' &&
-      Number.isFinite(point.price)
-    )
-  );
+// Certify bars and events together as of the original retrieval. A later
+// split cannot retroactively change the bytes of a verified cached snapshot.
+function coversExpirationHistory(history: ExpirationHistory, ticker: string, from: string, expiration: string): boolean {
+  if (!history || history.ticker !== ticker || !sameYahooInstrument(history.providerSymbol, ticker) || history.metadata?.interval !== '1d'
+    || history.corporateActionEvidenceComplete !== true || !Number.isFinite(history.fetchedAt)
+    || history.fetchedAt <= 0 || history.fetchedAt > Date.now() + 300_000
+    || !Array.isArray(history.points) || !Array.isArray(history.corporateActions)) return false;
+  const snapshotDate = usMarketDateIso(history.fetchedAt);
+  if (snapshotDate <= expiration) return false; // The expiration bar could still be intraday.
+  const sessions = new Set<string>();
+  for (const point of history.points) {
+    if (!point || typeof point.date !== 'string' || !isFiniteNumber(point.price) || point.price <= 0) return false;
+    const date = point.date.slice(0, 10);
+    if (toIsoDate(point.timestamp) !== date || sessions.has(date) || date > snapshotDate) return false;
+    sessions.add(date);
+  }
+  return history.corporateActions.every(action => action && ['split', 'dividend', 'capital_gain'].includes(action.type)
+    && typeof action.date === 'string' && toIsoDate(action.timestamp) === action.date.slice(0, 10))
+    && coversUsEquitySessions(sessions, from, snapshotDate);
+}
+
+type FindHistory = typeof findCachedDailyHistoryForDates;
+
+async function acquireExpirationHistory(ticker: string, from: string, expiration: string,
+  forceRefresh = false, findHistory: FindHistory = findCachedDailyHistoryForDates): Promise<ExpirationHistory> {
+  if (parseIsoDateUtc(from) == null || parseIsoDateUtc(expiration) == null || from > expiration
+    || expiration >= usMarketDateIso(Date.now())) throw new Error(UNVERIFIED_BASIS_WARNING);
+  const valid = (history: ExpirationHistory) => coversExpirationHistory(history, ticker, from, expiration);
+  if (!forceRefresh) {
+    const rich = findHistory(ticker, [from, expiration], valid);
+    if (rich && valid(rich)) return rich;
+  }
+  const key = `chart_history_expiration_v3:${ticker}`;
+  const end = addDaysIso(usMarketDateIso(Date.now()), 1);
+  const result = await requestMarketData<ExpirationHistory>({
+    key,
+    inFlightKey: `${key}:${from}:${end}`,
+    schemaVersion: 1,
+    source: 'portfolioExpirationClose',
+    endpoint: 'chart-history',
+    softTtlMs: 14 * 86_400_000,
+    hardTtlMs: 14 * 86_400_000,
+    mode: forceRefresh ? 'revalidate' : 'cache-first',
+    allowStaleOnError: false, validator: valid,
+    fetcher: async signal => {
+      const query = new URLSearchParams({ mode: 'expiration-basis', ticker, start: from, end });
+      const response = await fetchObservedMarketData('chart-history', '/api/chart-history?' + query, { signal }, 'portfolioExpirationArchive');
+      if (!response.ok) throw new Error(UNVERIFIED_BASIS_WARNING);
+      const history = await response.json();
+      return history;
+    },
+  }).catch(() => { throw new Error(UNVERIFIED_BASIS_WARNING); });
+  return result.data;
+}
+
+function expirationCloseFromHistory(history: ExpirationHistory, contractStartDate: string, expiration: string) {
+  const basis = assessExpirationCorporateActionBasis(history.corporateActions, contractStartDate, expiration);
+  if (!basis.safe) throw new Error(basis.warning);
+  const selected = selectExpirationClose(history.points, expiration);
+  if (!selected || selected.closeDate < contractStartDate) return null;
+  if (history.corporateActions.some(action => action.type === 'split' && action.date.slice(0, 10) > selected.closeDate)) {
+    throw new Error('Yahoo reports a later split. Enter the as-traded expiration close to reconcile this lot.');
+  }
+  return { ...selected, basisStatus: 'provider_no_actions' as const, basisCheckedFrom: contractStartDate };
 }
 
 function rawDte(expiration: string, now = new Date()): number | null {
@@ -139,40 +166,10 @@ export function isArchivedTrade(trade: PortfolioTrade): boolean {
 }
 
 export async function getExpirationClosePrice(ticker: string, expirationDate: string, options: { forceRefresh?: boolean; contractStartDate?: string } = {}): Promise<ExpirationCloseResult | null> {
-  const normalizedTicker = ticker.trim().toUpperCase();
   const contractStartDate = options.contractStartDate;
-  if (!contractStartDate || parseIsoDateUtc(contractStartDate) == null) throw new Error(UNVERIFIED_BASIS_WARNING);
-  const start = addDaysIso(contractStartDate, -1);
-  const end = addDaysIso(expirationDate, 2);
-  const key = makeCacheKey(['portfolio_expiration_close', normalizedTicker, contractStartDate, expirationDate, 'basis_v2']);
-
-  const history = await cachedRequest(
-    key,
-    EXPIRATION_CLOSE_TTL,
-    async () => {
-      const response = await fetchObservedMarketData('chart-history', `/api/chart-history?ticker=${encodeURIComponent(normalizedTicker)}&start=${start}&end=${end}`, undefined, 'portfolioExpirationArchive');
-      if (!response.ok) throw new Error(`Failed to fetch expiration close for ${normalizedTicker}`);
-      const data = await response.json();
-      if (data.error) throw new Error(data.error);
-      if (!isValidHistory(data)) throw new Error('Invalid expiration close history response');
-      return data;
-    },
-    {
-      bypassCache: options.forceRefresh,
-      validator: isValidHistory,
-      diagnosticsEndpoint: 'chart-history',
-      diagnosticsSource: 'portfolioExpirationClose',
-    }
-  );
-
-  const basis = assessExpirationCorporateActionBasis(history.corporateActions, contractStartDate, expirationDate);
-  if (!basis.safe) throw new Error(basis.warning ?? UNVERIFIED_BASIS_WARNING);
-  const selected = selectExpirationClose(history.points, expirationDate);
-  return selected ? {
-    ...selected,
-    basisStatus: 'provider_no_actions',
-    basisCheckedFrom: contractStartDate,
-  } : null;
+  if (!contractStartDate) throw new Error(UNVERIFIED_BASIS_WARNING);
+  const history = await acquireExpirationHistory(ticker.trim().toUpperCase(), contractStartDate, expirationDate, options.forceRefresh);
+  return expirationCloseFromHistory(history, contractStartDate, expirationDate);
 }
 
 export function resolveExpiredTradeWithClose(
@@ -243,76 +240,45 @@ export function markExpirationPricePending(trade: PortfolioTrade, warning = 'Exp
 export async function archiveExpiredOpenTrades(trades: PortfolioTrade[], options: {
   now?: Date;
   concurrency?: number;
-  findRichHistory?: (ticker: string, dates: string[]) => ChartHistoryResponse | null;
-  fetchClose?: (ticker: string, expiration: string, options: { contractStartDate: string }) => Promise<ExpirationCloseResult | null>;
+  findRichHistory?: FindHistory;
 } = {}): Promise<{ trades: PortfolioTrade[]; changed: boolean }> {
   const now = options.now ?? new Date();
   const nowIso = now.toISOString();
-  const expired = trades.filter(trade => isExpiredUnresolvedOpenTrade(trade, now));
-  if (expired.length === 0) return { trades, changed: false };
-
-  const closeByKey = new Map<string, ExpirationCloseResult | null>();
-  const warningByKey = new Map<string, string>();
-  const datesByTicker = new Map<string, Set<string>>();
-  const startByKey = new Map<string, string>();
-  expired.forEach(trade => {
+  const byTicker = new Map<string, PortfolioTrade[]>();
+  for (const trade of trades) {
+    if (!isExpiredUnresolvedOpenTrade(trade, now)) continue;
     const ticker = trade.ticker.trim().toUpperCase();
-    const dates = datesByTicker.get(ticker) ?? new Set<string>();
-    dates.add(trade.expiration);
-    dates.add(trade.soldDate);
-    datesByTicker.set(ticker, dates);
-    const key = `${ticker}|${trade.expiration}`;
-    const previous = startByKey.get(key);
-    if (!previous || trade.soldDate < previous) startByKey.set(key, trade.soldDate);
-  });
-  const findRichHistory = options.findRichHistory ?? findCachedDailyHistoryForDates;
-  datesByTicker.forEach((dates, ticker) => {
-    const history = findRichHistory(ticker, [...dates]);
-    if (!history) return;
-    [...startByKey.entries()]
-      .filter(([key]) => key.startsWith(`${ticker}|`))
-      .forEach(([key, contractStartDate]) => {
-        const expiration = key.split('|')[1];
-        const basis = assessExpirationCorporateActionBasis(history.corporateActions, contractStartDate, expiration);
-        if (basis.safe) {
-          const selected = selectExpirationClose(history.points, expiration);
-          closeByKey.set(key, selected ? { ...selected, basisStatus: 'provider_no_actions', basisCheckedFrom: contractStartDate } : null);
-        }
-        else if (basis.warning) warningByKey.set(key, basis.warning);
-      });
-  });
-
-  const requirements = [...startByKey.entries()]
-    .map(([key, contractStartDate]) => {
-      const [ticker, expiration] = key.split('|');
-      return { ticker, expiration, contractStartDate, key };
-    })
-    .filter(requirement => !closeByKey.has(requirement.key) && !warningByKey.has(requirement.key));
-  const fetchClose = options.fetchClose ?? getExpirationClosePrice;
-  const settled = await mapWithConcurrency(requirements, options.concurrency ?? 3, requirement => fetchClose(
-    requirement.ticker,
-    requirement.expiration,
-    { contractStartDate: requirement.contractStartDate },
-  ));
-  settled.forEach((result, index) => {
-    const key = requirements[index].key;
-    closeByKey.set(key, result.status === 'fulfilled' ? result.value : null);
-    if (result.status === 'rejected' && result.reason instanceof Error) warningByKey.set(key, result.reason.message);
-  });
+    const group = byTicker.get(ticker) ?? [];
+    group.push(trade);
+    byTicker.set(ticker, group);
+  }
+  if (!byTicker.size) return { trades, changed: false };
 
   const byId = new Map<string, PortfolioTrade>();
-  expired.forEach(trade => {
-    const result = closeByKey.get(`${trade.ticker.trim().toUpperCase()}|${trade.expiration}`) ?? null;
-    byId.set(
-      trade.id,
-      result
-        ? resolveExpiredTradeWithClose(trade, result.closePrice, result.closeDate, 'expiration_close', result.warning, nowIso, result)
-        : markExpirationPricePending(trade, warningByKey.get(`${trade.ticker.trim().toUpperCase()}|${trade.expiration}`) ?? 'Expiration close unavailable', nowIso)
-    );
+  const groups = [...byTicker.entries()];
+  const histories = await mapWithConcurrency(groups, options.concurrency ?? 3, ([ticker, lots]) => {
+    const from = lots.reduce((date, lot) => lot.soldDate < date ? lot.soldDate : date, lots[0].soldDate);
+    const expiration = lots.reduce((date, lot) => lot.expiration > date ? lot.expiration : date, lots[0].expiration);
+    return acquireExpirationHistory(ticker, from, expiration, false, options.findRichHistory);
   });
-
-  return {
-    changed: byId.size > 0,
-    trades: trades.map(trade => byId.get(trade.id) ?? trade),
-  };
+  histories.forEach((history, index) => {
+    const results = new Map<string, ExpirationCloseResult | string>();
+    for (const trade of groups[index][1]) {
+      const key = trade.soldDate + '|' + trade.expiration;
+      let result = results.get(key);
+      if (result === undefined) {
+        try {
+          if (history.status === 'rejected') throw history.reason;
+          result = expirationCloseFromHistory(history.value, trade.soldDate, trade.expiration) ?? 'Expiration close unavailable';
+        } catch (error) {
+          result = error instanceof Error ? error.message : UNVERIFIED_BASIS_WARNING;
+        }
+        results.set(key, result);
+      }
+      byId.set(trade.id, typeof result === 'string'
+        ? markExpirationPricePending(trade, result, nowIso)
+        : resolveExpiredTradeWithClose(trade, result.closePrice, result.closeDate, 'expiration_close', result.warning, nowIso, result));
+    }
+  });
+  return { changed: true, trades: trades.map(trade => byId.get(trade.id) ?? trade) };
 }

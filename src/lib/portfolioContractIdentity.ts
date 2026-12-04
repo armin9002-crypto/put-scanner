@@ -1,3 +1,4 @@
+import { yahooOptionRootMatches } from '../../shared/yahooOptionIdentity.js';
 import { parseYahooOptionContractIdentity } from './optionMarketIntegrity.ts';
 import type { OptionContract } from './types.ts';
 
@@ -64,7 +65,7 @@ export function optionContractMatchesExactIdentity(
   if (!contract.contractSymbol) return true;
 
   const occ = parseYahooOptionContractIdentity(contract.contractSymbol);
-  return occ.ticker === ticker
+  return yahooOptionRootMatches(ticker, occ.ticker)
     && occ.type === 'P'
     && occ.expiration === expirationSeconds
     && occ.strike != null

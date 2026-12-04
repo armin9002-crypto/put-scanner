@@ -176,28 +176,28 @@ test('Portfolio 20-position refresh shares 6 chains and applies each result by c
   });
 });
 
-test('expiration repair reuses one rich ticker history and never re-resolves immutable trades', async () => {
+test('expiration repair reuses one rich ticker history and never re-resolves immutable trades', async t => {
   const base = (id, expiration, strike) => ({
-    id, ticker: 'SPY', strike, expiration, contracts: 1, premium: 1, soldDate: '2024-01-02', status: 'open',
+    id, ticker: 'SPY', strike, expiration, contracts: 1, premium: 1, soldDate: '2024-02-15', status: 'open',
     entrySnapshot: {}, latestMarketData: {}, createdAt: '2024-01-02T00:00:00Z', updatedAt: '2024-01-02T00:00:00Z',
   });
   const points = [
-    { timestamp: Date.parse('2024-01-19T00:00:00Z') / 1000, date: '2024-01-19T00:00:00Z', price: 480 },
+    { timestamp: Date.parse('2024-02-15T00:00:00Z') / 1000, date: '2024-02-15T00:00:00Z', price: 480 },
     { timestamp: Date.parse('2024-02-16T00:00:00Z') / 1000, date: '2024-02-16T00:00:00Z', price: 500 },
   ];
   let richLookups = 0;
   let networkLookups = 0;
+  t.mock.method(globalThis, 'fetch', async () => { networkLookups++; throw new Error('unexpected request'); });
   const first = await archiveExpiredOpenTrades([
-    base('a', '2024-01-19', 470), base('b', '2024-01-19', 475), base('c', '2024-02-16', 490),
+    base('a', '2024-02-15', 470), base('b', '2024-02-15', 475), base('c', '2024-02-16', 490),
   ], {
     now: new Date('2026-08-14T00:00:00Z'),
-    findRichHistory: () => { richLookups += 1; return { ticker: 'SPY', displayTicker: 'SPY', timeframe: '2Y', points, corporateActions: [], fetchedAt: Date.now(), metadata: { interval: '1d' } }; },
-    fetchClose: async () => { networkLookups += 1; return null; },
+    findRichHistory: () => { richLookups += 1; return { ticker: 'SPY', displayTicker: 'SPY', timeframe: '2Y', points, providerSymbol: 'SPY', corporateActionEvidenceComplete: true, corporateActions: [], fetchedAt: Date.parse('2024-02-17T20:00:00Z'), metadata: { interval: '1d' } }; },
   });
   assert.equal(richLookups, 1);
   assert.equal(networkLookups, 0);
   assert.deepEqual(first.trades.map(trade => trade.expirationClosePrice), [480, 480, 500]);
-  const second = await archiveExpiredOpenTrades(first.trades, { now: new Date('2026-08-14T00:00:00Z'), fetchClose: async () => { networkLookups += 1; return null; } });
+  const second = await archiveExpiredOpenTrades(first.trades, { now: new Date('2026-08-14T00:00:00Z') });
   assert.equal(second.changed, false);
   assert.equal(networkLookups, 0);
 });

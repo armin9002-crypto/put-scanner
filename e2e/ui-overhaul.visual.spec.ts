@@ -179,7 +179,7 @@ test.describe('UI overhaul deterministic visual matrix', () => {
   test.skip(!phase, 'Run through npm run visual:ui1 -- before|after.');
   test.beforeEach(async ({ page }) => {
     await page.addInitScript(({ expiration, nearExpiration }) => {
-      localStorage.setItem('scanner_option_expirations_v1', JSON.stringify({ TQQQ: { dates: [nearExpiration, expiration], updatedAt: '2026-08-27T12:00:00.000Z' } }));
+      localStorage.setItem('scanner_option_expirations_v2', JSON.stringify({ TQQQ: { dates: [nearExpiration, expiration], updatedAt: '2026-08-27T12:00:00.000Z' } }));
       if (!localStorage.getItem('put_scanner_theme')) localStorage.setItem('put_scanner_theme', 'dark');
       localStorage.removeItem('put_scanner_debug_layout');
       localStorage.removeItem('put_scanner_debug_network');

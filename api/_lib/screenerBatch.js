@@ -8,13 +8,17 @@ import { calendarDateIso, calendarDaysBetween, usMarketDateIso } from '../../sha
 import { fetchYahooVolatilityContext } from './ivRank.js';
 import { fetchYahooOptions, inspectYahooOptionData, normalizeTimestampSeconds } from './yahoo.js';
 
-export const SCREENER_BATCH_VERSION = 4;
+export const SCREENER_BATCH_VERSION = 5;
 export const SCREENER_BATCH_TIMEOUT_MS = 6_000;
 export const SCREENER_BATCH_MAX_BYTES = 1_100_000;
 
 function compactContract(contract) {
   return {
     contractSymbol: contract?.contractSymbol ?? null,
+    contractSize: contract?.contractSize,
+    currency: contract?.currency,
+    expiration: contract?.expiration,
+    nonStandard: contract?.nonStandard,
     strike: contract?.strike ?? null,
     lastPrice: contract?.lastPrice ?? null,
     lastTradeDate: contract?.lastTradeDate ?? null,
@@ -38,12 +42,14 @@ export function compactYahooOptionData(data) {
   return {
     optionChain: {
       result: [{
-        quote: { regularMarketPrice: result.quote?.regularMarketPrice ?? null },
-        expirationDates: Array.isArray(result.expirationDates) ? result.expirationDates : [],
+        underlyingSymbol: result.underlyingSymbol,
+        quote: { symbol: result.quote?.symbol, quoteType: result.quote?.quoteType, currency: result.quote?.currency, regularMarketPrice: result.quote?.regularMarketPrice ?? null },
+        expirationDates: result.expirationDates,
         options: chain ? [{
           expirationDate: chain.expirationDate ?? null,
           puts: Array.isArray(chain.puts) ? chain.puts.map(compactContract) : [],
-        }] : [],
+          calls: Array.isArray(chain.calls) && chain.calls.length === 0 ? [] : undefined,
+        }] : result.options,
       }],
     },
   };
@@ -100,7 +106,7 @@ export async function buildScreenerBatch(options = {}) {
 
   const initial = await mapWithConcurrency(chunk.tickers, concurrency, async ticker => {
     const data = await fetchOptions(ticker, null, { timeoutMs: SCREENER_BATCH_TIMEOUT_MS, onAttempt, signal: options.signal });
-    const inspection = inspectYahooOptionData(data);
+    const inspection = inspectYahooOptionData(data, ticker);
     if (inspection.status !== 'optionable' && inspection.status !== 'no_options') throw new Error(`Yahoo returned an incomplete option chain for ${ticker}`);
     return { ticker, data, status: inspection.status };
   }, { signal: options.signal, onActiveChange: observe });
@@ -157,7 +163,7 @@ export async function buildScreenerBatch(options = {}) {
       return { ...task, value: await fetchVolatilityContext(task.ticker, { optionData: task.data, timeoutMs: SCREENER_BATCH_TIMEOUT_MS, onAttempt, signal: options.signal }) };
     }
     const value = await fetchOptions(task.ticker, task.date, { timeoutMs: SCREENER_BATCH_TIMEOUT_MS, onAttempt, signal: options.signal });
-    if (inspectYahooOptionData(value, task.date).status !== 'optionable') throw new Error(`Yahoo returned an incomplete option chain for ${task.ticker}`);
+    if (inspectYahooOptionData(value, task.ticker, task.date).status !== 'optionable') throw new Error(`Yahoo returned an incomplete option chain for ${task.ticker}`);
     return { ...task, value };
   }, { signal: options.signal, onActiveChange: observe });
 
@@ -201,7 +207,7 @@ export async function buildScreenerExpirationDataset(options = {}) {
   const onAttempt = () => { upstreamRequests += 1; };
   const settled = await mapWithConcurrency(SCREENER_TICKERS, options.concurrency ?? SCREENER_SERVER_CONCURRENCY, async ticker => {
     const data = await fetchOptions(ticker, { timeoutMs: SCREENER_BATCH_TIMEOUT_MS, onAttempt, signal: options.signal });
-    const inspection = inspectYahooOptionData(data);
+    const inspection = inspectYahooOptionData(data, ticker);
     if (inspection.status !== 'optionable' && inspection.status !== 'no_options') throw new Error(`Yahoo returned incomplete expiration metadata for ${ticker}`);
     const expirations = [...new Set([...inspection.expirationDates, ...(inspection.returnedExpiration == null ? [] : [inspection.returnedExpiration])])].sort((a, b) => a - b);
     if (inspection.status === 'optionable' && expirations.length === 0) throw new Error(`Yahoo returned incomplete expiration metadata for ${ticker}`);

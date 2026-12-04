@@ -66,7 +66,7 @@ async function seed(page: Page) {
   await page.addInitScript(({ nearExpiration, expiration }) => {
     if (sessionStorage.getItem('put_scanner_ui2_seeded') === 'true') return;
     sessionStorage.setItem('put_scanner_ui2_seeded', 'true');
-    localStorage.setItem('scanner_option_expirations_v1', JSON.stringify({ TQQQ: { dates: [nearExpiration, expiration], updatedAt: '2026-08-27T12:00:00.000Z' } }));
+    localStorage.setItem('scanner_option_expirations_v2', JSON.stringify({ TQQQ: { dates: [nearExpiration, expiration], updatedAt: '2026-08-27T12:00:00.000Z' } }));
     localStorage.removeItem('put_scanner_debug_layout');
     localStorage.removeItem('put_scanner_debug_network');
   }, { nearExpiration: NEAR_EXPIRATION, expiration: EXACT_EXPIRATION });

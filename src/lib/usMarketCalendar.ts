@@ -31,6 +31,7 @@ export const US_EQUITY_EXCEPTIONAL_FULL_DAY_CLOSURES_V1: ReadonlySet<string> = n
   '2012-10-29', // Hurricane Sandy.
   '2012-10-30', // Hurricane Sandy.
   '2018-12-05', // National day of mourning for President George H.W. Bush.
+  '2025-01-09', // National day of mourning for President Jimmy Carter.
 ]);
 
 export type MarketDateInput = Date | number | string;
@@ -142,7 +143,8 @@ export function usEquityMarketHolidayDates(year: number): Set<string> {
   const cached = holidayCache.get(year);
   if (cached) return cached;
   const holidays = new Set<string>([
-    observedFixedHoliday(year, 1, 1),
+    // The exchanges stay open on December 31 when January 1 is Saturday.
+    new Date(Date.UTC(year, 0, 1)).getUTCDay() === 6 ? isoDate(year, 1, 1) : observedFixedHoliday(year, 1, 1),
     nthWeekday(year, 1, 1, 3), // Martin Luther King Jr. Day
     nthWeekday(year, 2, 1, 3), // Presidents Day
     goodFriday(year),
@@ -179,6 +181,24 @@ export function isUsEquityTradingSession(value: string | Date): boolean {
   if (!date) return false;
   const weekday = date.getUTCDay();
   return weekday !== 0 && weekday !== 6 && !isUsEquityMarketHoliday(date);
+}
+
+export function usEquitySessionOnOrBefore(date: string): string | null {
+  const cursor = dateFromIso(date);
+  if (!cursor) return null;
+  while (!isUsEquityTradingSession(cursor)) cursor.setUTCDate(cursor.getUTCDate() - 1);
+  return dateKey(cursor);
+}
+
+/** A missing expected daily observation makes provider event silence inconclusive. */
+export function coversUsEquitySessions(sessions: ReadonlySet<string>, from: string, through: string): boolean {
+  const cursor = dateFromIso(from);
+  const end = dateFromIso(through);
+  if (!cursor || !end || cursor > end || end.getTime() - cursor.getTime() > 36600 * DAY_MS) return false;
+  for (; cursor <= end; cursor.setUTCDate(cursor.getUTCDate() + 1)) {
+    if (isUsEquityTradingSession(cursor) && !sessions.has(dateKey(cursor))) return false;
+  }
+  return true;
 }
 
 /** True only during the regular 09:30–16:00 America/New_York equity session. */

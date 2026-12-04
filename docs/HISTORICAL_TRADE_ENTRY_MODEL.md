@@ -13,7 +13,7 @@ A newly entered past expiration switches to Historical / Realized and defaults t
 
 ### Held to Expiration
 
-Save performs one cache-first canonical expiration-close lookup. The underlying price is Yahoo chart `indicators.quote[0].close` for the expiration date, or the nearest prior trading-day close. The adjusted-close series is not used.
+Save performs one cache-first canonical expiration-close lookup. The underlying price is Yahoo chart `indicators.quote[0].close` for the expected U.S. equity session. A weekend or holiday expiration uses the preceding session. A missing expected session leaves the lot pending. The adjusted-close series is not used.
 
 Once the close is safe, the existing expiration resolver derives:
 
@@ -26,11 +26,13 @@ Moneyness never implies assignment.
 
 ### Corporate-action safety
 
-The existing bounded Yahoo chart request asks for `div`, `splits`, and `capitalGains`. Put Scanner normalizes only `split`, `dividend`, and `capital_gain`, and checks the interval after the sold date through expiration: `(soldDate, expiration]`. An action before entry or after expiration does not block; an action effective on the sold date is assumed to be reflected in the contract terms available for trading that day.
+A single daily Yahoo snapshot supplies both closing prices and the requested split, dividend and capital-gain events. Two checks apply. First, the option's original deliverable must be compatible from sale through expiration. An action effective on the sale date is assumed to precede that day's trade. Second, the returned expiration close must still be on the strike's share basis as of the snapshot. A subsequent split or reverse split blocks automatic resolution even though the option had already expired. Post-expiration cash distributions do not adjust Yahoo's ordinary Close.
+
+A cache hit must carry the actual provider symbol, validated U.S. dollar equity or ETF daily bars and event evidence, and all expected observations from entry through the snapshot's New York retrieval date. The snapshot must have been obtained after the expiration date. A chart fetched before a later split can still verify the original close. A legacy chart without the evidence flag cannot. A cold sweep groups lots by ticker and requests one range from the earliest relevant sale through acquisition, using the assignment verifier's session coverage rule. Each distinct sale/expiration window retains its own deliverable assessment.
 
 | Provider result during the contract window | Policy |
 |---|---|
-| No normalized action and valid event coverage | Resolve from the unadjusted underlying close. |
+| No normalized action and valid event coverage | Resolve when the returned underlying close also passes the share-basis check. |
 | Forward split or reverse split | Pending. Strike, contract count, multiplier, or deliverable may have changed. |
 | Yahoo `dividend` | Pending. Ordinary dividends normally do not adjust listed options, but Yahoo supplies only date and amount and does not distinguish ordinary, special, liquidation, return-of-capital, or other potentially adjustable cash distributions. |
 | Yahoo `capital_gain` | Pending. OCC generally adjusts fund-share options for qualifying capital-gain distributions even when regularly scheduled. |
@@ -42,7 +44,9 @@ The provider taxonomy is not an OCC contract-adjustment record and does not iden
 
 Successful automatic resolution stores `provider_no_actions` basis provenance and the checked-from entry date. A later economic edit may reuse that close only when the marker covers the contract life. Any surfaced action or unverifiable coverage saves the trade as Expiration Price Pending for explicit Portfolio Maintenance. Existing realized History is never rewritten automatically.
 
-The expiration comparison continues to use Yahoo `indicators.quote[0].close`, not `adjclose`. A standard historical strike is compared with the actual unadjusted underlying close on expiration (or the nearest prior trading close); Yahoo adjusted close deliberately rewrites earlier prices for splits and distributions and is not a substitute for knowing the option contract terms.
+Yahoo's November 19, 2025 TQQQ daily Close was 50.025 in both a query ending before the November 20 split and one spanning it. The contemporaneous underlying price in Optionistics' November 19 option history is 100.05. SQQQ's November 19 Close was 75.60 in both queries despite the subsequent reverse split. ProShares confirmed a 2-for-1 TQQQ split and a 1-for-5 SQQQ reverse split effective before the November 20 open. The ordinary Close can therefore be restated even when the response contains no split event. No reconstructed, ratio-rounded price is stored. [ProShares split announcement](https://www.proshares.com/press-releases/proshares-announces-etf-share-splits5) ? [TQQQ option price history](https://www.optionistics.com/quotes/option-prices?optsym=TQQQ++270115P00078000)
+
+**Reviewing existing lots.** In a read-only account backup, inspect lots with `resolutionSource === 'expiration_close'`. Compare their stored close and close date with broker records when a split occurred after expiration but before the chart was obtained, the expected session observation was missing, or the instrument was uncertain. The older `provider_no_actions` marker describes the contract window and cannot establish the chart's retrieval date. A split after a verified as-traded observation does not invalidate it. For a confirmed discrepancy, use History's **Correct Price @ Exp.** on the individual expired lot with the broker-verified price. Pending lots use **Enter Exp. Price**. There is no automatic migration or account scan.
 
 References: [Yahoo adjusted-close definition](https://help.yahoo.com/kb/SLN28256.html), [OCC Characteristics and Risks of Standardized Options](https://www.theocc.com/company-information/documents-and-archives/options-disclosure-document), [OCC cash-dividend and distribution guidance](https://www.theocc.com/getmedia/21ed2c99-ab15-472a-aef1-a142f140e2b7/Interpretative-Guidance-on-the-Adjustment-Policy-for-Cash-Dividends-and-Distributions.pdf), [OCC contract-adjustment information memos](https://infomemo.theocc.com/infomemo/search).
 

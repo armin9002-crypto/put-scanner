@@ -16,9 +16,9 @@ import { assessUnderlying } from '../src/lib/recommendations/underlying.ts';
 const response = {
   optionChain: {
     result: [{
-      quote: { regularMarketPrice: 100, regularMarketTime: 1_800_000_000 },
-      expirationDates: [1_900_000_000],
-      options: [{ expirationDate: 1_900_000_000, puts: [{ strike: 90, bid: 1, ask: 1.1, lastPrice: 1.05, lastTradeDate: 1_799_000_000 }], calls: [] }],
+      quote: { symbol: 'TST', quoteType: 'EQUITY', regularMarketPrice: 100, regularMarketTime: 1_800_000_000 },
+      expirationDates: [1_792_108_800],
+      options: [{ expirationDate: 1_792_108_800, puts: [{ contractSymbol: 'TST261016P00090000', currency: 'USD', contractSize: 'REGULAR', strike: 90, bid: 1, ask: 1.1, lastPrice: 1.05, lastTradeDate: 1_799_000_000 }], calls: [] }],
     }],
   },
 };
@@ -37,7 +37,7 @@ test('Prompt #4 shared grammar keeps run, evidence, and progress orthogonal', ()
 });
 
 test('normalization preserves the original evidence observation instead of restamping retained data', () => {
-  const chain = normalizeOptionChainData(response, 'TST', 1_900_000_000, 'prompt4', 'network', null, {
+  const chain = normalizeOptionChainData(response, 'TST', 1_792_108_800, 'prompt4', 'network', null, {
     observedAt: 1_700_000_000_000,
     cachedAt: 1_700_100_000_000,
     freshness: 'stale',

@@ -54,6 +54,9 @@ export interface OptionContract {
   volume: number | null;
   openInterest: number | null;
   contractSymbol?: string | null;
+  contractSize?: string | null;
+  currency?: string | null;
+  nonStandard?: boolean | null;
   rawLastPrice?: number | null;
   rawBid?: number | null;
   rawAsk?: number | null;
@@ -74,6 +77,8 @@ export type OptionChainSource = 'cache' | 'stale' | 'network' | 'fresh';
 
 export interface OptionChainMeta {
   ticker: string;
+  providerSymbol?: string | null;
+  providerConfirmedEmpty?: boolean;
   requestedExpiration: number | null;
   returnedExpiration: number | null;
   expirationDate: number | null;
