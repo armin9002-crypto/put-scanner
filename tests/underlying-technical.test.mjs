@@ -131,6 +131,37 @@ test('missing close history stays missing and never manufactures a technical sta
   assert.equal(row.technicalAssessment.state, 'INSUFFICIENT_DATA');
 });
 
+test('Pulse uses chronological observations after removing missing prices and clipping the evaluation time', () => {
+  const history = points(stateHistories().STRONG_TREND);
+  const asOf = history[279].timestamp;
+  const invalid = [null, undefined, NaN, Infinity, -Infinity]
+    .map((price, i) => ({ ...history[100 + i], price }));
+  const unsorted = [...history, ...invalid].reverse();
+  const untouched = structuredClone(unsorted);
+
+  assert.deepEqual(buildEtfPulseRow(ETF, unsorted, 999, asOf), buildEtfPulseRow(ETF, history.slice(0, 280), null, asOf));
+  assert.deepEqual(unsorted, untouched);
+});
+
+test('Pulse preserves exact moving-average comparisons and overflow handling', () => {
+  const decimal = buildEtfPulseRow(ETF, points(Array(260).fill(0.1)));
+  assert.equal(decimal.sma50, 0.09999999999999996);
+  assert.equal(decimal.sma200, 0.10000000000000007);
+  assert.equal(decimal.persistenceAbove50, 1);
+  assert.equal(decimal.persistenceAbove200, 0);
+  assert.equal(decimal.sma200Slope20, 0);
+
+  const extreme = buildEtfPulseRow(ETF, points(Array(260).fill(Number.MAX_VALUE)));
+  assert.equal(extreme.sma200, null);
+  assert.equal(extreme.sma200Slope20, null);
+  assert.equal(extreme.persistenceAbove200, 0);
+  assert.equal(extreme.high52Week, Number.MAX_VALUE);
+  assert.equal(extreme.low52Week, Number.MAX_VALUE);
+  assert.equal(extreme.position52Week, null);
+  assert.equal(extreme.rsi14, 50);
+  assert.equal(extreme.realizedVolatility60, 0);
+});
+
 test('identical ETF Pulse input produces a byte-equivalent shared assessment', () => {
   const history = points(stateHistories().CONSTRUCTIVE_PULLBACK);
   const first = buildEtfPulseRow(ETF, history).technicalAssessment;

@@ -1,3 +1,74 @@
+# Measured performance pass — December 2026
+
+Baseline `aca5ce730100279d3d5286b9e0c81a1ceee4dc64` was Ready on the Vercel production alias and returned HTTP 200 on December 4. It includes the verified-assignment and ticker-level refresh-provenance changes. The working tree contained five unrelated edits, excluded from this pass.
+
+## Bottlenecks and decisions
+
+1. **Loaded Portfolio History dominated browser work.** In the baseline desktop sequence, Portfolio had the largest main-thread task and most sampled application JavaScript. A separate Node 24.15 benchmark with 202 fabricated lots, including 24 assignments, measured marked History computation at **32.18 → 14.91 ms** across five interleaved samples of 60 derivations after warmup. The distinct contract count fell **5.68 → 0.52 ms** by using the canonical key directly. Marked groups, rows, totals and cohorts fell **22.09 → 11.97 ms** by sharing canonical lot calculations for the filtered population and valuation date. Strict date validation also dropped repeat parsing. The isolated output comparison was deeply equal across counts, lot and position rows, group and grand totals, realized economics, and assignment cohorts. New regressions exercise dated marks, partial sales, invalid dates, and canonical holding-day calculations.
+2. **Expiration discovery was the slowest observed production origin call.** Two existing December 4 function logs for the baseline SHA reported **2,325 and 2,498 ms**, 78 returned tickers, and 85 provider HTTP attempts apiece. Four observed batch-price calls took **63–287 ms**, with one attempt on the one-symbol calls and five on the 84-symbol calls. Origin logs exclude edge hits. This short window contained no Screener-batch, Pulse, or Options origin calls and supports neither a live cache hit rate nor a before-and-after origin speed claim.
+3. **ETF Pulse repeated history preparation.** At 86 tickers × 504 fabricated daily closes, 15 interleaved batches after three warmups fell **388.0 → 184.9 ms** elapsed and **344.0 → 156.0 ms** process CPU. Each ticker now shares its cleaned series across indicators, and YTD uses one canonical normalization. All 254 comparisons matched complete output rows and shared technical assessments, including short and malformed series, duplicates, as-of clipping, extreme values, and live-price overrides. The SMA preserves accumulation order at floating-point boundaries. A sliding sum was rejected because it can change comparisons at equality.
+4. **Independent price and option-chain acquisitions waited in series.** Portfolio and Watchlist now reserve part of the three-slot logical provider budget for batch prices and start only the chains that fit while prices are pending. A price batch can occupy up to three slots, so a broad refresh still waits. Chain deduplication, request counts, refresh modes, and route cancellation remain in effect. Assigned-share basis evidence still follows price observation. The new scheduler gates application acquisition slots while the existing provider circuit and retry rules continue to apply.
+
+## Requests, workload bounds and cache findings
+
+- The batch-price endpoint accepts up to 100 unique valid tickers, matching client segmentation and accommodating the 84-symbol Scanner universe in one request. Larger custom collections are split by the client. Custom daily chart requests require real ordered dates and share the existing 100-year basis-evidence horizon. The named `All` chart and supported assignment/expiration-basis requests stay available. Tests confirm early validation without provider work, 100+1 client chunking, and unchanged basis evidence.
+- Screener and Recommendations share eligible exact option-chain evidence with downstream option views. Their whole-batch keys differ across nearest, date and representative acquisition modes. Within each mode, a mocked one-selected-then-full-chunk sequence made one browser request, with the second selection reusing the fixed-key memory entry. In cold synthetic batches with 100 puts per chain, one selected ticker occupied 3 of 9 logical nearest operations and 54,731 of 163,839 JSON bytes. For representative acquisition it occupied 5 of 15 operations and 108,920 of 326,604 bytes. In a mixed rising/falling synthetic universe the real qualification path admitted 55 of 84 tickers across all 28 chunks, leaving 29 cold batch slots unused. These fixtures bound potential waste. They do not estimate its frequency in live markets.
+- Target-specific batch keys were rejected. For the synthetic representative batch, targeting one member and later all three would require 20 operations across two misses versus 15 for a shared warm key. Strict per-ticker origin reuse would need comparable live hit-rate and provenance evidence. A bounded scheduling model for a single slow discovery member was 267 → 196 ms at the median, while balanced input was 153 → 152 ms. There was no live latency distribution to justify changing batch scheduling and partial-failure behavior in this release. Yahoo cookie/crumb reuse and reuse of discovery in volatility acquisition already exist. Volatility remains an input to Recommendations.
+- Scanner, Portfolio and Watchlist reuse eligible ticker prices through the existing broker. Pulse and Recommendations share technical history/row evidence. The Vercel last-known-good expiration dataset supports availability rather than mark freshness. The short warm-navigation heap check and fixed storage footprint do not justify evicting eligible entries or risking extra network calls.
+
+## Browser measurements
+
+Milliseconds, medians of two runs. First content means a visible route heading or view-specific content (the option table or Portfolio schedule), plus two animation frames for client-side navigation. Sampled application script time sums Chrome samples attributed to bundled JavaScript, including framework code. The largest task covers the full recorded interaction sequence.
+
+| Route | First content | Sampled app script | Largest task | Loaded table rows |
+| --- | ---: | ---: | ---: | ---: |
+| Scanner | 1,748 → 1,753 | 2 → 3 after startup | 0 → 0 after startup | — |
+| Portfolio | 3,967 → 3,583 | 13,211 → 14,088 | 1,993 → 1,746 | 262 |
+| Options | 808 → 525 | 411 → 383 | 198 → 189 | 81 |
+| Watchlist | 1,631 → 1,643 | 879 → 954 | 283 → 282 | 81 |
+| Screener | 1,566 → 1,396 | 2,228 → 2,509 | 1,404 → 1,602 | 1,344 |
+| ETF Pulse | 1,476 → 1,316 | 1,598 → 882 | 974 → 565 | 86 |
+| Recommendations | 1,113 → 1,178 | 1,446 → 904 | 894 → 484 | 8 |
+
+| Explicit refresh | Click through completed UI | Price request start through final option response |
+| --- | ---: | ---: |
+| Portfolio | 5,696 → 5,067 | 2,728 → 2,312 |
+| Watchlist | 987 → 954 | 561 → 391 |
+| Recommendations | 2,533 → 1,959 | — |
+
+Price and option requests overlapped on both refreshed routes in both after samples. Portfolio's mode-and-filter sequence took 3,715 → 4,624 ms even though the isolated calculations fell. Rendering and test automation still dominate large History interactions. Pulse's window interaction took 914 → 748 ms. Screener still has a large loaded-table task. Options and other route differences without attributable changes are descriptive only. A separate warm Pulse cycle measured a first loaded table of 989 → 743 ms and subsequent median 311 → 293 ms. Over four cycles, forced-GC JavaScript heap went from 7.09 to 8.10 MB before and 6.94 to 8.06 MB after. Local storage held steady at about 496 KB (estimated UTF-16 bytes). This was a short repeated workflow with fixed fixture cardinality, so it cannot rule out long-running growth with many unique selections.
+
+The browser request and logical fixture-attempt counts matched. Scanner made seven market requests. After Scanner, Portfolio made two price and eight chain requests across auto and explicit refresh, Options made two requests, Watchlist made three across auto and explicit refresh, Screener made 28 batches, Pulse made one aggregate request, and Recommendations made one Pulse request and 28 representative batches. Scenario headers include Scanner startup and report 52, 62, 56, 55, 304, 138, and 390 attempts by table order. Those are fixture counters, with no live upstream traffic. In the fixture, Pulse's response was 1,915,383 encoded bytes and the 28 Screener batch responses totaled 645,110 bytes, both unchanged. Total fixture-build JS/CSS grew by 157 bytes (2,183,821 → 2,183,978), including a 497-byte Portfolio route increase. The entry bundle and CSS sizes matched, and lazy-startup assertions passed.
+
+## Verification
+
+- `npm run verify` passed typecheck, all 676 Node tests, all 94 self-checks, responsive source guardrails, the production build, and lint with zero errors. `npm run build:report` and `npm run request:ledger` passed.
+- The fixture production builds passed 16 desktop/mobile Playwright scenarios per version and the additional warm-session case on each build. Screenshot review included desktop marked History and Pulse and mobile Portfolio and History.
+- The release build passed 10 targeted desktop and eight targeted phone regression scenarios, including assignment reconciliation, retained market evidence, Watchlist sorting, and refresh intent. Two further development Strict Mode checks held the price response and verified exactly one option chain could start while it was pending. Scanner price-budget assertions ran on the production build because development effect replay can produce an additional canceled request. Cold desktop Scanner used one 84-symbol request. Portfolio → Scanner → Portfolio refresh used batches of 1, 83, and 1 ticker.
+
+## December reproduction
+
+Build the baseline application at `aca5ce7` and the current application into separate fixture dist directories. Run the **current** Playwright spec against both builds so populations and request conditions match. From the repository in PowerShell:
+
+```powershell
+$env:VITE_SUPABASE_URL='https://visual-fixture.supabase.co'
+$env:VITE_SUPABASE_PUBLISHABLE_KEY='sb_publishable_visual_fixture'
+npm.cmd run build -- --outDir e2e-artifacts/perf-dist --sourcemap
+$env:PERF_LABEL='dec-before'
+$env:PERF_DIST_DIR='e2e-artifacts/perf-dist'
+npx.cmd --no-install playwright test --config playwright.performance.config.ts --grep 'first navigation|mobile route visual' --repeat-each=2
+npx.cmd --no-install playwright test --config playwright.performance.config.ts --grep 'warm routes'
+# Repeat with the optimized build in perf-after-dist and label dec-after.
+node scripts/performance-summary.mjs dec-before dec-after
+npm.cmd run request:ledger
+```
+
+Chrome 158, Node 24.15, 1440×900, 4× CPU slowdown, 60 ms configured latency, and 1.5 MB/s download were used for desktop cases. The fixture intercepts market/account traffic and blocks external requests. Refresh injects 100 ms for prices and 250 ms for options. Desktop starts in a fresh browser context on Scanner, then navigates to the named route. Mobile 390×844 opens routes directly and checks overflow, loaded Options rows, and Portfolio History. The separate unthrottled warm test cycles Scanner, Pulse and Watchlist with repeated Pulse refresh and forced GC. Browser profile durations include instrumentation and scheduling effects. Browser counters and provider-attempt headers come from the fixture. Live origin timings above come from pre-existing production logs.
+
+The ignored workspace artifacts include the Chrome profiles, screenshots, logs, fixture builds, and the isolated `e2e-artifacts/etf-pulse-benchmark.mjs` and `e2e-artifacts/history-performance-comparison.mjs` programs with their baseline source snapshots. In a clean shell, `npm run verify` and `npm run build:report` verify the release build without fixture values.
+
+---
+
 # Measured performance pass — September 2026
 
 Baseline: `b02822d` on `main`, after retired Portfolio OCR removal. Measurements were collected September 21; final visual/build checks resumed September 26 after an execution usage limit. Unrelated local documentation changes were preserved.

@@ -161,6 +161,7 @@ import {
   isPortfolioContractPosition,
   type PortfolioContractPosition,
 } from '../lib/portfolioContractPositions';
+import { makePortfolioContractKey } from '../lib/portfolioContractIdentity';
 import { useAccountState } from '../lib/cloudState/accountStateContext';
 import { useBlockingOverlayBehavior } from '../lib/blockingOverlay';
 import PortfolioAssignmentManager from '../components/PortfolioAssignmentManager';
@@ -168,7 +169,7 @@ import { deriveAssignedLotEconomics, summarizeAssignedHoldings, type PortfolioAs
 
 import {
   buildAssignedShareStrategyAggregates, buildAssignedShareStrategyCohorts, buildAssignedShareStrategyGroups,
-  deriveAssignedShareStrategyRow, hasConfirmedAssignedHolding,
+  deriveAssignedShareStrategyRow, hasConfirmedAssignedHolding, prepareAssignedShareStrategy,
 } from '../lib/portfolioHistoryStrategy';
 
 type HistoryMetricsMode = NonNullable<PortfolioOriginPresentation['historyMetricsMode']>;
@@ -1675,17 +1676,18 @@ export default function PortfolioPage() {
   const automaticHistoryMode = useMemo(() => hasConfirmedAssignedHolding(allArchivedTrades) ? 'shares' : 'options', [allArchivedTrades]);
   const historyMetricsMode = historyMetricsChoice ?? automaticHistoryMode;
   const mobileHistoryPopulation = useMemo(() => filterHistoryTrades(scopedArchivedTrades, historyOutcomeFilter), [scopedArchivedTrades, historyOutcomeFilter]);
+  const mobileHistoryMarketDate = isPhone && historyMetricsMode === 'shares' ? todayIso() : undefined;
   const mobileHistoryCaption = useMemo(() => {
     if (!isPhone) return '';
-    const positions = buildHistoricalContractPositions(mobileHistoryPopulation).length;
+    const positions = new Set(mobileHistoryPopulation.map(makePortfolioContractKey)).size;
     const population = `${positions} positions · ${mobileHistoryPopulation.length} entries`;
     if (historyMetricsMode === 'shares') {
-      const metrics = buildAssignedShareStrategyAggregates(mobileHistoryPopulation);
+      const metrics = buildAssignedShareStrategyAggregates(mobileHistoryPopulation, { marketDate: mobileHistoryMarketDate });
       return `${population} · ${formatCurrency(metrics.pnl)} total P&L${strategyCoverage(metrics)}`;
     }
     const summary = buildArchiveSummary(mobileHistoryPopulation);
     return `${population} · ${formatCurrency(summary.realizedPnl, 0)} ${summary.resolvedTrades < mobileHistoryPopulation.length ? 'known realized' : 'realized'}`;
-  }, [isPhone, mobileHistoryPopulation, historyMetricsMode]);
+  }, [isPhone, mobileHistoryPopulation, historyMetricsMode, mobileHistoryMarketDate]);
   const markSummary = useMemo(() => calculatePortfolioMarkSummary(valuationLots, markBasis), [valuationLots, markBasis]);
   const currentAyCoverage = useMemo(() => calculatePortfolioCurrentAyCoverage(valuationLots, markBasis), [valuationLots, markBasis]);
   const maintenanceAssessment = useMemo(() => assessPortfolioMaintenance(trades), [trades]);
@@ -2084,25 +2086,26 @@ export default function PortfolioPage() {
 
       const nowIso = new Date().toISOString();
       const tickers = [...new Set([...open, ...assignedHoldings].map(trade => trade.ticker))];
-      const batchPriceResult = await fetchBatchPricesResult(tickers, { mode, signal: controller.signal }).catch(error => {
+      const pendingPrices = fetchBatchPricesResult(tickers, { mode, signal: controller.signal }).catch(error => {
         if ((error as { name?: unknown })?.name === 'AbortError') throw error;
         return null;
       });
-      const batchPrices = batchPriceResult?.data ?? null;
-      let partialFailure = batchPriceResult == null || batchPriceResult.staleFallbackUsed || batchPriceResult.missingTickers.length > 0;
       const requestItems = open.map(trade => {
         const timestamp = isoToUnixSeconds(trade.expiration);
         return timestamp == null ? null : { ticker: trade.ticker, expirationTimestamp: timestamp };
       }).filter((item): item is { ticker: string; expirationTimestamp: number } => item != null);
-      const [evidence, acquired] = await Promise.all([
-        collectAssignmentEvidence(assignedHoldings, batchPriceResult, controller.signal),
+      const [[batchPriceResult, evidence], acquired] = await Promise.all([
+        pendingPrices.then(async result => [result, await collectAssignmentEvidence(assignedHoldings, result, controller.signal)] as const),
         requestItems.length > 0 ? acquireOptionChains<OptionsChainData>(requestItems, {
           source: 'Portfolio:refreshOpenTrades',
           limit: 3,
+          signal: controller.signal,
+          pendingPrices: { result: pendingPrices, tickerCount: tickers.length },
           fetchChain: (ticker, timestamp) => acquirePortfolioValuationChain(() => fetchOptions(ticker, timestamp, { source: 'Portfolio:refreshOpenTrades', refreshMode: mode, signal: controller.signal })),
-        })
-        : { byKey: new Map<string, OptionsChainData>(), failedKeys: new Set<string>() },
+        }) : { byKey: new Map<string, OptionsChainData>(), failedKeys: new Set<string>() },
       ]);
+      const batchPrices = batchPriceResult?.data ?? null;
+      let partialFailure = batchPriceResult == null || batchPriceResult.staleFallbackUsed || batchPriceResult.missingTickers.length > 0;
       const optionsByKey = acquired.byKey;
       const failedKeys = new Set(acquired.failedKeys);
       acquired.byKey.forEach((data, key) => {
@@ -3025,16 +3028,20 @@ function performanceForRow(trade: PortfolioTrade, strategy?: StrategyPerformance
   };
 }
 
-function RealizedHistoryChart({ trades, shareMetrics }: { trades: PortfolioTrade[]; shareMetrics: boolean }) {
+function RealizedHistoryChart({ trades, preparedStrategy }: {
+  trades: PortfolioTrade[];
+  preparedStrategy: ReturnType<typeof prepareAssignedShareStrategy> | null;
+}) {
   const [metric, setMetric] = useState<RealizedHistoryMetric>('realizedPnl');
   const [period, setPeriod] = useState<RealizedPnlPeriod>('month');
-  const buckets = useMemo(() => shareMetrics
-    ? buildAssignedShareStrategyCohorts(trades, period).map(bucket => ({
+  const shareMetrics = preparedStrategy != null;
+  const buckets = useMemo(() => preparedStrategy
+    ? buildAssignedShareStrategyCohorts(trades, period, preparedStrategy).map(bucket => ({
       ...bucket, capture: bucket.pnlOverPremium, coverage: strategyCoverage(bucket),
     }))
     : buildExpirationPeriodRealizedPnl(trades, period).map(bucket => ({
       ...bucket, pnl: bucket.realizedPnl, capture: bucket.captured, coverage: '',
-    })), [period, shareMetrics, trades]);
+    })), [period, preparedStrategy, trades]);
   const hasBuckets = buckets.length > 0;
   const plotRef = useRef<HTMLDivElement>(null);
   const [plotWidth, setPlotWidth] = useState(0);
@@ -3248,21 +3255,26 @@ function ArchiveHistorySection({
 }) {
   const visibleTrades = useMemo(() => filterHistoryTrades(trades, outcomeFilter), [outcomeFilter, trades]);
   const shareMetrics = metricsMode === 'shares';
-  const shares = useMemo(() => summarizeAssignedHoldings(visibleTrades), [visibleTrades]);
+  const marketDate = shareMetrics ? todayIso() : '';
+  const preparedStrategy = useMemo(() => shareMetrics ? prepareAssignedShareStrategy(visibleTrades, { marketDate }) : null,
+    [marketDate, shareMetrics, visibleTrades]);
+  const shares = useMemo(() => summarizeAssignedHoldings(visibleTrades, marketDate || undefined), [marketDate, visibleTrades]);
 
-  const visiblePositions = useMemo(() => buildHistoricalContractPositions(visibleTrades), [visibleTrades]);
+  const visiblePositions = useMemo(() => shareMetrics ? null : buildHistoricalContractPositions(visibleTrades), [shareMetrics, visibleTrades]);
+  const visiblePositionCount = useMemo(() => visiblePositions?.length ?? new Set(visibleTrades.map(makePortfolioContractKey)).size,
+    [visiblePositions, visibleTrades]);
   const visibleSummary = useMemo(() => buildArchiveSummary(visibleTrades), [visibleTrades]);
-  const visibleGroups = useMemo<Array<HistoryGroup & { strategy?: ReturnType<typeof buildAssignedShareStrategyAggregates> }>>(() => shareMetrics
-    ? buildAssignedShareStrategyGroups(visibleTrades, groupMode)
-    : buildHistoryGroups(visiblePositions, groupMode).map(group => ({ ...group, strategy: undefined })),
-  [shareMetrics, visibleTrades, visiblePositions, groupMode]);
+  const visibleGroups = useMemo<Array<HistoryGroup & { strategy?: ReturnType<typeof buildAssignedShareStrategyAggregates> }>>(() => preparedStrategy
+    ? buildAssignedShareStrategyGroups(visibleTrades, groupMode, preparedStrategy)
+    : buildHistoryGroups(visiblePositions ?? [], groupMode).map(group => ({ ...group, strategy: undefined })),
+  [preparedStrategy, visibleTrades, visiblePositions, groupMode]);
   const strategyRows = useMemo(() => {
     const result = new Map<PortfolioTrade, StrategyPerformance>();
-    if (shareMetrics) for (const group of visibleGroups) {
-      for (const row of group.trades) result.set(row, deriveAssignedShareStrategyRow(row));
+    if (preparedStrategy) for (const group of visibleGroups) {
+      for (const row of group.trades) result.set(row, deriveAssignedShareStrategyRow(row, preparedStrategy));
     }
     return result;
-  }, [shareMetrics, visibleGroups]);
+  }, [preparedStrategy, visibleGroups]);
   const sortedHistoryGroups = useMemo(() => sortHistoryGroups(visibleGroups, historySortField, historySortDir, (row, field) => {
     const strategy = strategyRows.get(row);
     if (strategy) {
@@ -3274,7 +3286,8 @@ function ArchiveHistorySection({
     return getHistorySortValue(row, field);
   }), [historySortDir, historySortField, visibleGroups, strategyRows]);
   const visibleGrandTotals = useMemo(() => buildHistoryGroupAggregates(visibleTrades), [visibleTrades]);
-  const strategyTotals = useMemo(() => shareMetrics ? buildAssignedShareStrategyAggregates(visibleTrades) : null, [shareMetrics, visibleTrades]);
+  const strategyTotals = useMemo(() => preparedStrategy ? buildAssignedShareStrategyAggregates(visibleTrades, preparedStrategy) : null,
+    [preparedStrategy, visibleTrades]);
   const pnlLabel = shareMetrics ? 'Total P&L' : 'Realized P&L';
   const ayLabel = shareMetrics ? 'Strategy AY' : 'Realized AY';
   const ratioLabel = shareMetrics ? 'P&L / Premium' : '% Captured';
@@ -3392,7 +3405,7 @@ function ArchiveHistorySection({
       <div className="portfolio-history-outcome-bar mb-2 flex h-2 overflow-hidden rounded-full" style={{ backgroundColor: 'var(--surface-alt)' }} title={`Expired Worthless ${visibleSummary.counts.expired_worthless} · Closed ${visibleSummary.counts.closed} · Expired ITM ${visibleSummary.counts.expired_itm} · Assigned ${visibleSummary.counts.assigned}`}>
         {(['expired_worthless', 'closed', 'expired_itm', 'assigned'] as const).map((outcome, index) => <div key={outcome} style={{ width: `${visibleSummary.percentages[outcome] * 100}%`, backgroundColor: ['var(--green)', 'var(--accent)', 'var(--red)', 'var(--orange)'][index] }} />)}
       </div>
-      <RealizedHistoryChart trades={visibleTrades} shareMetrics={shareMetrics} />
+      <RealizedHistoryChart trades={visibleTrades} preparedStrategy={preparedStrategy} />
       <div className={`${mobileHistoryClass} space-y-2`}>
         {sortedHistoryGroups.map(group => {
           const collapsed = isHistoryGroupCollapsed(group);
@@ -3413,7 +3426,7 @@ function ArchiveHistorySection({
           </Fragment>;
         })}
         <div className="portfolio-history-mobile-grand-total" aria-label="History totals">
-          <div><strong>Totals</strong><small>{visiblePositions.length} positions · {visibleGrandTotals.tradeCount} entries · {visibleGrandTotals.contractCount} contracts{strategyTotals && strategyCoverage(strategyTotals)}</small></div>
+          <div><strong>Totals</strong><small>{visiblePositionCount} positions · {visibleGrandTotals.tradeCount} entries · {visibleGrandTotals.contractCount} contracts{strategyTotals && strategyCoverage(strategyTotals)}</small></div>
           <div><small>Gross Risk</small><strong>{formatCurrency(visibleGrandTotals.grossRisk, 0)}</strong></div>
           <div><small>Premium</small><strong>{formatCurrency(visibleGrandTotals.premium, 0)}</strong></div>
           <div><small>{pnlLabel}</small><strong style={{ color: pnlColor(strategyTotals ? strategyTotals.pnl : visibleGrandTotals.realizedPnl) }}>{formatCurrency(strategyTotals ? strategyTotals.pnl : visibleGrandTotals.realizedPnl)}</strong></div>

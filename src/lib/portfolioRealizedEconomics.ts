@@ -6,16 +6,18 @@ import { deriveAssignedLotEconomics, getPortfolioAssignment } from './portfolioA
 import type { PortfolioTrade } from './portfolioStorage.ts';
 
 function calendarDaysBetween(start: string, end: string | undefined): number | undefined {
-  if (!validIsoDate(start) || !validIsoDate(end)) return undefined;
-  const days = Math.round((Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86_400_000);
-  return Number.isFinite(days) && days >= 0 ? days : undefined;
+  const startTime = historicalDateTimestamp(start);
+  const endTime = historicalDateTimestamp(end);
+  return startTime != null && endTime != null && endTime >= startTime
+    ? (endTime - startTime) / 86_400_000 : undefined;
 }
 
-function validIsoDate(value: string | undefined): value is string {
-  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const [year, month, day] = value.split('-').map(Number);
-  const timestamp = Date.UTC(year, month - 1, day);
-  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === value;
+function historicalDateTimestamp(value: string | undefined): number | null {
+  // Preserve the legacy four-digit-year range and reject normalized rollovers.
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value < '0100-01-01') return null;
+  const timestamp = Date.parse(`${value}T00:00:00Z`);
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === value
+    ? timestamp : null;
 }
 
 /**
@@ -63,6 +65,16 @@ export function canonicalHistoricalRealizedPnl(trade: PortfolioTrade): number | 
   return null;
 }
 
+function historicalExitDate(trade: PortfolioTrade): string | undefined {
+  return trade.status === 'closed'
+    ? trade.closeDate
+    : trade.status === 'expired'
+      ? trade.expiration
+      : trade.status === 'assigned'
+        ? trade.resolvedDate ?? trade.closeDate
+        : undefined;
+}
+
 /**
  * Canonical economic realization date for a resolved historical trade.
  * Expirations realize on the contract expiration date even when maintenance
@@ -70,20 +82,14 @@ export function canonicalHistoricalRealizedPnl(trade: PortfolioTrade): number | 
  */
 export function canonicalHistoricalRealizedDate(trade: PortfolioTrade): string | null {
   if (trade.assignment) return null; // Each subsequent sale has its own realization date.
-  const date = trade.status === 'closed'
-    ? trade.closeDate
-    : trade.status === 'expired'
-      ? trade.expiration
-      : trade.status === 'assigned'
-        ? trade.resolvedDate ?? trade.closeDate
-        : undefined;
-  return validIsoDate(date) ? date : null;
+  const date = historicalExitDate(trade);
+  return date && historicalDateTimestamp(date) != null ? date : null;
 }
 
 export function canonicalHistoricalDaysHeld(trade: PortfolioTrade): number | null {
   const exitDate = trade.assignment ? trade.assignment.date : (trade.status === 'expired_price_pending'
     ? trade.expiration
-    : canonicalHistoricalRealizedDate(trade));
+    : historicalExitDate(trade));
   return calendarDaysBetween(trade.soldDate, exitDate ?? undefined) ?? null;
 }
 

@@ -3,6 +3,7 @@ import { mapWithConcurrency } from '../shared/concurrency.js';
 import { observeMarketRequest } from './_lib/requestObservability.js';
 import { yahooDailyChange } from './_lib/dailyChange.js';
 import { sameYahooInstrument } from '../shared/yahooOptionIdentity.js';
+import { MAX_PRICE_BATCH_TICKERS, PRICE_PROVIDER_CHUNK_SIZE, PRICE_PROVIDER_CONCURRENCY } from '../shared/batchPriceLimits.js';
 
 function percentChange(current, past) {
   return current != null && past != null && past > 0 ? (current - past) / past * 100 : null;
@@ -17,13 +18,18 @@ export default async function handler(req, res) {
   const symbols = [...new Set(String(rawTickers).split(',').map(symbol => symbol.trim().toUpperCase()).filter(symbol => /^[A-Z0-9.^-]{1,12}$/.test(symbol)))];
   observation.setCounts({ tickerCount: symbols.length });
   if (symbols.length === 0) return res.status(400).json({ error: 'No valid ticker symbols' });
+  if (symbols.length > MAX_PRICE_BATCH_TICKERS) {
+    return res.status(400).json({ error: `A price batch supports up to ${MAX_PRICE_BATCH_TICKERS} unique tickers.` });
+  }
 
   const chunks = [];
-  for (let index = 0; index < symbols.length; index += 20) chunks.push(symbols.slice(index, index + 20));
+  for (let index = 0; index < symbols.length; index += PRICE_PROVIDER_CHUNK_SIZE) {
+    chunks.push(symbols.slice(index, index + PRICE_PROVIDER_CHUNK_SIZE));
+  }
   res.setHeader('X-PutScanner-Upstream-Requests', String(chunks.length));
 
   const errors = [];
-  const settled = await mapWithConcurrency(chunks, 3, async chunk => {
+  const settled = await mapWithConcurrency(chunks, PRICE_PROVIDER_CONCURRENCY, async chunk => {
     try {
       const url = `https://query2.finance.yahoo.com/v7/finance/spark?symbols=${encodeURIComponent(chunk.join(','))}&range=3mo&interval=1d`;
       const response = await yahooFetch(url, { endpoint: 'prices', signal: observation.signal });
@@ -35,7 +41,7 @@ export default async function handler(req, res) {
       errors.push({ symbols: chunk, status: error?.status, error: error?.message || 'Yahoo prices failed' });
       return [];
     }
-  });
+  }, { signal: observation.signal });
   const responses = settled.map(result => result.status === 'fulfilled' ? result.value : []);
 
   const results = responses.flat();

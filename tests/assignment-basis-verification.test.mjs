@@ -238,3 +238,24 @@ test('Yahoo range and split event evidence are validated before projecting a sha
   meta.currency = 'CAD';
   assert.equal((await request(prices, { tickers: 'SOXL' })).SOXL.priceObservedAt, null);
 });
+
+test('custom chart ranges reject invalid or oversized work before contacting Yahoo', async t => {
+  const provider = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    chart: { error: null, result: [{ meta: {}, timestamp: [] }] },
+  }));
+  async function request(query) {
+    const res = { setHeader() {}, status(code) { this.code = code; return this; }, json() {} };
+    await chartHistory({ query: { ticker: 'SPY', ...query }, headers: {} }, res);
+    return res.code;
+  }
+  assert.equal(await request({ start: '2026-01-01' }), 400);
+  assert.equal(await request({ start: '2026-02-30', end: '2026-03-05' }), 400);
+  assert.equal(await request({ start: '2026-01-02', end: '2026-01-01' }), 400);
+  assert.equal(await request({ start: '1925-01-01', end: '2026-01-01' }), 400);
+  assert.equal(await request({ timeframe: 'constructor' }), 400);
+  assert.equal(provider.mock.callCount(), 0);
+  assert.equal(await request({ start: '1970-01-01', end: '2026-01-01' }), 200);
+  assert.equal(await request({ start: '1993-01-29', end: '2026-01-01', mode: 'expiration-basis' }), 200);
+  assert.equal(await request({ timeframe: 'All' }), 200);
+  assert.equal(provider.mock.callCount(), 3);
+});

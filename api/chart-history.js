@@ -1,6 +1,10 @@
 import { fetchYahooChartHistory } from './_lib/chartHistory.js';
 import { observeMarketRequest } from './_lib/requestObservability.js';
 
+// Preserve the existing assignment and expiration evidence horizon for
+// custom daily charts as well.
+const MAX_CUSTOM_RANGE_SECONDS = 366 * 100 * 86_400;
+
 const TIMEFRAME_CONFIG = {
   '1D': {
     range: '1d',
@@ -74,7 +78,8 @@ const TIMEFRAME_CONFIG = {
 function parseDateOnly(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const timestamp = Date.parse(`${value}T00:00:00Z`);
-  return Number.isFinite(timestamp) ? Math.floor(timestamp / 1000) : null;
+  const seconds = Math.floor(timestamp / 1000);
+  return Number.isFinite(seconds) && isoDateFromSeconds(seconds) === value ? seconds : null;
 }
 
 function isoDateFromSeconds(value) {
@@ -111,11 +116,11 @@ export default async function handler(req, res) {
   const end = parseDateOnly(req.query.end);
   const assignmentBasis = mode === 'assignment-basis';
   const verifyingBasis = assignmentBasis || mode === 'expiration-basis';
-  if (verifyingBasis && (!start || !end || end <= start || end - start > 366 * 100 * 86400
-    || isoDateFromSeconds(start) !== req.query.start || isoDateFromSeconds(end) !== req.query.end)) {
-    return res.status(400).json({ error: 'Basis verification requires an explicit date range.' });
+  const hasDateRange = verifyingBasis || req.query.start != null || req.query.end != null;
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  if (hasDateRange && (start == null || end == null || end <= start || end - start > MAX_CUSTOM_RANGE_SECONDS)) {
+    return res.status(400).json({ error: 'Custom history requires two valid dates in order, at most 100 years apart.' });
   }
-  const hasDateRange = start != null && end != null && end > start;
   const config = hasDateRange
     ? {
       interval: '1d',
@@ -125,9 +130,7 @@ export default async function handler(req, res) {
       period2: end,
       rangeLabel: `${req.query.start}:${req.query.end}`,
     }
-    : TIMEFRAME_CONFIG[timeframe];
-
-  res.setHeader('Access-Control-Allow-Origin', '*');
+    : Object.hasOwn(TIMEFRAME_CONFIG, timeframe) ? TIMEFRAME_CONFIG[timeframe] : null;
 
   if (!ticker) {
     return res.status(400).json({ error: 'Missing ticker' });

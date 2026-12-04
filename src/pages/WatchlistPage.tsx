@@ -239,29 +239,30 @@ export default function WatchlistPage() {
     try {
       const uniqueTickers = [...new Set(currentItems.map(item => item.ticker))];
       const refreshMode = explicit ? 'revalidate' : 'cache-first';
-      const batchResult = await fetchBatchPricesResult(uniqueTickers, { mode: refreshMode, signal: controller.signal }).catch(error => {
+      const pendingPrices = fetchBatchPricesResult(uniqueTickers, { mode: refreshMode, signal: controller.signal }).catch(error => {
         if ((error as { name?: unknown })?.name === 'AbortError') throw error;
         return null;
       });
-      const nextPriceStatuses = batchResult?.byTicker ?? {};
-      const missingTickers = batchResult?.missingTickers ?? [];
-      const retainedTickers = batchResult?.retainedTickers ?? [];
-
       const requestItems = currentItems
         .filter(item => {
           const rawDte = calculateDte(item.expiry);
           return !isPastWatchlistExpirationDte(rawDte);
         })
         .map(item => ({ ticker: item.ticker, expirationTimestamp: item.expiryTimestamp }));
-      const acquired = await acquireOptionChains<OptionsChainData>(requestItems, {
+      const [batchResult, acquired] = await Promise.all([pendingPrices, acquireOptionChains<OptionsChainData>(requestItems, {
         source: explicit ? 'Watchlist:refreshAll' : 'Watchlist:autoRefresh',
         limit: 3,
+        signal: controller.signal,
+        pendingPrices: { result: pendingPrices, tickerCount: uniqueTickers.length },
         fetchChain: (ticker, timestamp) => fetchOptions(ticker, timestamp, {
           source: explicit ? 'Watchlist:refreshAll' : 'Watchlist:autoRefresh',
           refreshMode,
           signal: controller.signal,
         }),
-      });
+      })]);
+      const nextPriceStatuses = batchResult?.byTicker ?? {};
+      const missingTickers = batchResult?.missingTickers ?? [];
+      const retainedTickers = batchResult?.retainedTickers ?? [];
       const optionsByKey = acquired.byKey;
       let partialFailure = batchResult == null || batchResult?.staleFallbackUsed === true || missingTickers.length > 0 || retainedTickers.length > 0;
 

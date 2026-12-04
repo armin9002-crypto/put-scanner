@@ -164,3 +164,23 @@ test('prices endpoint caches full coverage and never caches incomplete or explic
   assert.equal((await run({ tickers: 'UNLISTED' })).code, 422);
   assert.equal((await run({ tickers: 'TNA', revalidate: '1' })).headers.get('Cache-Control'), 'private, no-store');
 });
+
+test('prices endpoint bounds valid unique tickers and the client splits larger custom sets', async t => {
+  const tickers = Array.from({ length: 101 }, (_, index) => `CUSTOM${index}`);
+  const provider = t.mock.method(globalThis, 'fetch', async () => Response.json({ spark: { result: [] } }));
+  const res = {
+    setHeader() {},
+    status(code) { this.statusCode = code; return this; },
+    json() { return this.statusCode; },
+  };
+  assert.equal(await pricesHandler({ query: { tickers: tickers.join(',') } }, res), 400);
+  assert.equal(provider.mock.callCount(), 0);
+  assert.equal(await pricesHandler({ query: { tickers: [...tickers.slice(0, 100), 'custom0', '!'].join(',') } }, res), 422);
+  assert.equal(provider.mock.callCount(), 5);
+  provider.mock.restore();
+
+  const fixture = priceFixture(t, symbols => fixture.reply(Object.fromEntries(symbols.map(ticker => [ticker, row(ticker, 50)]))));
+  const result = await fetchBatchPricesResult(tickers);
+  assert.deepEqual(fixture.calls.map(call => call.tickers.length), [100, 1]);
+  assert.equal(Object.keys(result.data).length, 101);
+});

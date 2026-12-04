@@ -1,7 +1,7 @@
 import type { ChartPoint } from './chartHistory';
 import type { ETFInfo } from './types';
 import type { MarketDateInput } from './usMarketCalendar.ts';
-import { resolveCanonicalYtdBaseline, resolveCanonicalYtdEnd } from '../../shared/ytdBaseline.js';
+import { buildCanonicalYtdView } from '../../shared/ytdBaseline.js';
 import {
   UNDERLYING_TECHNICAL_CONFIG,
   assessUnderlyingTechnicalMetrics,
@@ -80,8 +80,7 @@ function safeRatio(numerator: number | null, denominator: number | null): number
   return Number.isFinite(value) ? value : null;
 }
 
-export function calculateReturn(points: ChartPoint[], lookbackTradingDays: number): number | null {
-  const clean = cleanPoints(points);
+function calculateReturn(clean: ChartPoint[], lookbackTradingDays: number): number | null {
   const latest = clean[clean.length - 1]?.price;
   const prior = clean[clean.length - 1 - lookbackTradingDays]?.price;
   const ratio = safeRatio(finite(latest), finite(prior));
@@ -89,45 +88,41 @@ export function calculateReturn(points: ChartPoint[], lookbackTradingDays: numbe
 }
 
 export function calculateYtdReturn(points: ChartPoint[], asOf: MarketDateInput = new Date()): number | null {
-  const clean = cleanPoints(points);
-  const baseline = resolveCanonicalYtdBaseline(clean, asOf);
-  const end = resolveCanonicalYtdEnd(clean, asOf);
-  const ratio = safeRatio(finite(end?.price), finite(baseline?.price));
+  const { baseline, points: yearPoints } = buildCanonicalYtdView(points, asOf);
+  const ratio = safeRatio(finite(yearPoints[yearPoints.length - 1]?.price), finite(baseline?.price));
   return ratio == null ? null : ratio - 1;
 }
 
-export function calculateSma(points: ChartPoint[], period: number): number | null {
-  const clean = cleanPoints(points);
-  if (clean.length < period) return null;
-  const slice = clean.slice(-period);
-  const total = slice.reduce((sum, point) => sum + point.price, 0);
-  const value = total / period;
+function averagePriceWindow(clean: ChartPoint[], period: number, end: number): number {
+  // Keep the original summation order for exact comparisons near a moving-average boundary.
+  let total = 0;
+  for (let index = end - period; index < end; index += 1) total += clean[index].price;
+  return total / period;
+}
+
+function calculateSma(clean: ChartPoint[], period: number, end = clean.length): number | null {
+  if (end < period) return null;
+  const value = averagePriceWindow(clean, period, end);
   return Number.isFinite(value) ? value : null;
 }
 
-export function calculateSmaSlope(points: ChartPoint[], period: number, observationLookback: number): number | null {
-  const clean = cleanPoints(points);
-  if (observationLookback <= 0 || clean.length < period + observationLookback) return null;
-  const current = calculateSma(clean, period);
-  const prior = calculateSma(clean.slice(0, -observationLookback), period);
+function calculateSmaSlope(clean: ChartPoint[], period: number, observationLookback: number, current: number | null): number | null {
+  const prior = calculateSma(clean, period, clean.length - observationLookback);
   const ratio = safeRatio(current, prior);
   return ratio == null ? null : ratio - 1;
 }
 
-export function calculatePersistenceAboveSma(points: ChartPoint[], period: number, observations: number): number | null {
-  const clean = cleanPoints(points);
+function calculatePersistenceAboveSma(clean: ChartPoint[], period: number, observations: number): number | null {
   if (observations <= 0 || clean.length < period + observations - 1) return null;
   let above = 0;
   for (let index = clean.length - observations; index < clean.length; index += 1) {
-    const start = index - period + 1;
-    const movingAverage = clean.slice(start, index + 1).reduce((sum, point) => sum + point.price, 0) / period;
+    const movingAverage = averagePriceWindow(clean, period, index + 1);
     if (clean[index].price >= movingAverage) above += 1;
   }
   return above / observations;
 }
 
-export function calculateRealizedVolatility(points: ChartPoint[], period: number = UNDERLYING_TECHNICAL_CONFIG.lookbacks.realizedVolatility20): number | null {
-  const clean = cleanPoints(points);
+function calculateRealizedVolatility(clean: ChartPoint[], period: number): number | null {
   if (clean.length < period + 1) return null;
   const slice = clean.slice(-(period + 1));
   const returns: number[] = [];
@@ -142,15 +137,13 @@ export function calculateRealizedVolatility(points: ChartPoint[], period: number
   return Number.isFinite(realizedVolatility) ? realizedVolatility : null;
 }
 
-export function calculateRsi14(points: ChartPoint[]): number | null {
-  const clean = cleanPoints(points);
+function calculateRsi14(clean: ChartPoint[], end = clean.length): number | null {
   const period = UNDERLYING_TECHNICAL_CONFIG.lookbacks.rsi;
-  if (clean.length < period + 1) return null;
-  const slice = clean.slice(-(period + 1));
+  if (end < period + 1) return null;
   let gains = 0;
   let losses = 0;
-  for (let index = 1; index < slice.length; index += 1) {
-    const change = slice[index].price - slice[index - 1].price;
+  for (let index = end - period; index < end; index += 1) {
+    const change = clean[index].price - clean[index - 1].price;
     if (change >= 0) gains += change;
     else losses += Math.abs(change);
   }
@@ -162,26 +155,21 @@ export function calculateRsi14(points: ChartPoint[]): number | null {
   return Number.isFinite(rsi) ? rsi : null;
 }
 
-export function calculateRsiChange(points: ChartPoint[], observationLookback: number): number | null {
-  const clean = cleanPoints(points);
-  if (observationLookback <= 0 || clean.length < UNDERLYING_TECHNICAL_CONFIG.lookbacks.rsi + 1 + observationLookback) return null;
-  const current = calculateRsi14(clean);
-  const prior = calculateRsi14(clean.slice(0, -observationLookback));
+function calculateRsiChange(clean: ChartPoint[], observationLookback: number, current: number | null): number | null {
+  const prior = calculateRsi14(clean, clean.length - observationLookback);
   return current == null || prior == null ? null : current - prior;
 }
 
-export function calculate52WeekHigh(points: ChartPoint[]): number | null {
-  const clean = cleanPoints(points).slice(-UNDERLYING_TECHNICAL_CONFIG.lookbacks.year);
-  if (clean.length === 0) return null;
-  const high = Math.max(...clean.map(point => point.price));
-  return Number.isFinite(high) ? high : null;
-}
-
-export function calculate52WeekLow(points: ChartPoint[]): number | null {
-  const clean = cleanPoints(points).slice(-UNDERLYING_TECHNICAL_CONFIG.lookbacks.year);
-  if (clean.length === 0) return null;
-  const low = Math.min(...clean.map(point => point.price));
-  return Number.isFinite(low) ? low : null;
+function calculate52WeekRange(clean: ChartPoint[]): { high52Week: number | null; low52Week: number | null } {
+  let high = -Infinity;
+  let low = Infinity;
+  const start = Math.max(0, clean.length - UNDERLYING_TECHNICAL_CONFIG.lookbacks.year);
+  for (let index = start; index < clean.length; index += 1) {
+    const { price } = clean[index];
+    high = Math.max(high, price);
+    low = Math.min(low, price);
+  }
+  return { high52Week: finite(high), low52Week: finite(low) };
 }
 
 export function calculatePercentOf52WeekHigh(latest: number | null, high: number | null): number | null {
@@ -199,8 +187,7 @@ export function calculate52WeekDrawdown(latest: number | null, high: number | nu
   return percent == null ? null : Math.min(0, percent - 1);
 }
 
-export function calculateRecentDrawdown(points: ChartPoint[], latest: number | null, period: number = UNDERLYING_TECHNICAL_CONFIG.lookbacks.recentDrawdown): number | null {
-  const clean = cleanPoints(points);
+function calculateRecentDrawdown(clean: ChartPoint[], latest: number | null, period: number): number | null {
   if (latest == null || clean.length < period) return null;
   const recent = clean.slice(-period);
   const recentHigh = Math.max(...recent.map(point => point.price));
@@ -208,8 +195,7 @@ export function calculateRecentDrawdown(points: ChartPoint[], latest: number | n
   return ratio == null ? null : Math.min(0, ratio - 1);
 }
 
-export function calculateRecoveryFromLow(points: ChartPoint[], latest: number | null, period: number): number | null {
-  const clean = cleanPoints(points);
+function calculateRecoveryFromLow(clean: ChartPoint[], latest: number | null, period: number): number | null {
   if (latest == null || clean.length < period) return null;
   const recentLow = Math.min(...clean.slice(-period).map(point => point.price));
   const ratio = safeRatio(latest, Number.isFinite(recentLow) ? recentLow : null);
@@ -312,8 +298,7 @@ export function buildEtfPulseRow(etf: ETFInfo, points: ChartPoint[], latestPrice
   const sma20 = calculateSma(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma20);
   const sma50 = calculateSma(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma50);
   const sma200 = calculateSma(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma200);
-  const high52Week = calculate52WeekHigh(clean);
-  const low52Week = calculate52WeekLow(clean);
+  const { high52Week, low52Week } = calculate52WeekRange(clean);
   const distance20 = latest != null && sma20 != null ? latest / sma20 - 1 : null;
   const distance50 = latest != null && sma50 != null ? latest / sma50 - 1 : null;
   const distance200 = latest != null && sma200 != null ? latest / sma200 - 1 : null;
@@ -340,7 +325,7 @@ export function buildEtfPulseRow(etf: ETFInfo, points: ChartPoint[], latestPrice
       oneYear: calculateReturn(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.oneYearReturn),
     },
     rsi14,
-    rsi14Change5: calculateRsiChange(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.rsiChange),
+    rsi14Change5: calculateRsiChange(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.rsiChange, rsi14),
     realizedVolatility20,
     realizedVolatility60,
     realizedVolatilityAcceleration: volatilityRatio,
@@ -350,9 +335,9 @@ export function buildEtfPulseRow(etf: ETFInfo, points: ChartPoint[], latestPrice
     distance20,
     distance50,
     distance200,
-    sma20Slope5: calculateSmaSlope(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma20, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma20Slope),
-    sma50Slope10: calculateSmaSlope(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma50, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma50Slope),
-    sma200Slope20: calculateSmaSlope(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma200, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma200Slope),
+    sma20Slope5: calculateSmaSlope(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma20, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma20Slope, sma20),
+    sma50Slope10: calculateSmaSlope(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma50, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma50Slope, sma50),
+    sma200Slope20: calculateSmaSlope(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma200, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma200Slope, sma200),
     persistenceAbove50: calculatePersistenceAboveSma(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma50, UNDERLYING_TECHNICAL_CONFIG.lookbacks.persistence),
     persistenceAbove200: calculatePersistenceAboveSma(clean, UNDERLYING_TECHNICAL_CONFIG.lookbacks.sma200, UNDERLYING_TECHNICAL_CONFIG.lookbacks.persistence),
     high52Week,

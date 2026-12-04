@@ -232,9 +232,9 @@ export function assignmentHoldingOutcome(trade: PortfolioTrade, today?: string) 
   return balances.remainingShares === 0 ? 'sold' : balances.sales.length ? 'partially_sold' : 'holding';
 }
 
-export function summarizeAssignedHoldings(trades: readonly PortfolioTrade[]) {
+export function summarizeAssignedHoldings(trades: readonly PortfolioTrade[], marketDate?: string) {
   const assigned = trades.filter(trade => trade.status === 'assigned');
-  const lots = assigned.map(trade => deriveAssignedLotEconomics(trade));
+  const lots = assigned.map(trade => deriveAssignedLotEconomics(trade, { marketDate }));
   const known = lots.filter(lot => lot != null);
   const complete = known.length === assigned.length && known.every(lot => lot.combinedPnl != null);
   const held = known.filter(lot => lot.remainingShares > 0);

@@ -64,8 +64,8 @@ test('Scanner aggregate price and fund-asset paths remain bounded for 84 symbols
   const fundEndpoint = readFileSync(new URL('../api/fund-metadata.js', import.meta.url), 'utf8');
   assert.equal(ETF_LIST.length, 84);
   assert.ok(encodeURIComponent(ETF_LIST.map(etf => etf.ticker).join(',')).length < 2_000);
-  assert.match(pricesEndpoint, /index \+= 20/);
-  assert.match(pricesEndpoint, /mapWithConcurrency\(chunks, 3/);
+  assert.match(pricesEndpoint, /index \+= PRICE_PROVIDER_CHUNK_SIZE/);
+  assert.match(pricesEndpoint, /mapWithConcurrency\(chunks, PRICE_PROVIDER_CONCURRENCY/);
   assert.match(fundEndpoint, /symbols\.length > 100/);
 });
 

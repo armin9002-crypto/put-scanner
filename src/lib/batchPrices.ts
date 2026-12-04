@@ -6,12 +6,12 @@ import {
 import { normalizeMarketTimestamp } from './marketTimestamp.ts';
 import { fetchObservedMarketData, recordRequestDiagnostic } from './requestDiagnostics.ts';
 import { sameYahooInstrument } from '../../shared/yahooOptionIdentity.js';
+import { MAX_PRICE_BATCH_TICKERS } from '../../shared/batchPriceLimits.js';
 
 const SOFT_TTL = 3 * 60_000;
 const HARD_TTL = 45 * 60_000;
 // One browser request still covers the cold scanner universe. The server
 // acquires up to 20 symbols per upstream call with a concurrency limit of three.
-const MAX_BATCH_SIZE = 100;
 const CACHE_KEY = 'price_cache_ticker_v1';
 const SOURCE = 'fetchBatchPrices';
 type Price = BatchPriceData[string];
@@ -123,8 +123,8 @@ export async function fetchBatchPricesResult(tickers: string[], options: { mode?
     mode !== 'cache-first' || (initial.get(ticker)?.meta.freshness ?? 'expired') === 'expired'
   ));
   const acquired = new Map<string, BatchAcquisition>();
-  for (let index = 0; index < needed.length; index += MAX_BATCH_SIZE) {
-    const batch = needed.slice(index, index + MAX_BATCH_SIZE);
+  for (let index = 0; index < needed.length; index += MAX_PRICE_BATCH_TICKERS) {
+    const batch = needed.slice(index, index + MAX_PRICE_BATCH_TICKERS);
     try {
       const { data } = await acquirePrices(batch, mode, signal);
       signal?.throwIfAborted();

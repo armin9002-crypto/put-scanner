@@ -16,6 +16,10 @@ import type { PortfolioTrade } from './portfolioStorage.ts';
 
 export interface AssignedShareStrategyOptions { marketDate?: string; today?: string }
 
+interface AssignedShareStrategyReadOptions extends AssignedShareStrategyOptions {
+  readLot?: (trade: PortfolioTrade) => AssignedShareStrategyLot;
+}
+
 export interface AssignedShareStrategyLot {
   trade: PortfolioTrade;
   kind: 'ordinary' | 'assigned' | 'unconfirmed';
@@ -221,24 +225,34 @@ export function aggregateAssignedShareStrategy(lots: readonly AssignedShareStrat
   };
 }
 
-export function deriveAssignedShareStrategyRow(row: PortfolioTrade, options: AssignedShareStrategyOptions = {}): AssignedShareStrategyRow {
-  const lots = sourceLots(row).map(lot => deriveAssignedShareStrategyLot(lot, options));
+/** Reuse the marked lot values across one filtered History population and valuation date. */
+export function prepareAssignedShareStrategy(rows: readonly PortfolioTrade[], options: AssignedShareStrategyOptions): AssignedShareStrategyReadOptions {
+  const byTrade = new Map(rows.flatMap(sourceLots).map(lot => [lot, deriveAssignedShareStrategyLot(lot, options)]));
+  return { ...options, readLot: trade => byTrade.get(trade) ?? deriveAssignedShareStrategyLot(trade, options) };
+}
+
+function readStrategyLot(trade: PortfolioTrade, options: AssignedShareStrategyReadOptions): AssignedShareStrategyLot {
+  return options.readLot?.(trade) ?? deriveAssignedShareStrategyLot(trade, options);
+}
+
+export function deriveAssignedShareStrategyRow(row: PortfolioTrade, options: AssignedShareStrategyReadOptions = {}): AssignedShareStrategyRow {
+  const lots = sourceLots(row).map(lot => readStrategyLot(lot, options));
   return { lots, complete: lots.every(lot => lot.pnl != null), ...aggregateAssignedShareStrategy(lots) };
 }
 
-export function buildAssignedShareStrategyAggregates(rows: readonly PortfolioTrade[], options: AssignedShareStrategyOptions = {}) {
-  return aggregateAssignedShareStrategy(rows.flatMap(sourceLots).map(lot => deriveAssignedShareStrategyLot(lot, options)));
+export function buildAssignedShareStrategyAggregates(rows: readonly PortfolioTrade[], options: AssignedShareStrategyReadOptions = {}) {
+  return aggregateAssignedShareStrategy(rows.flatMap(sourceLots).map(lot => readStrategyLot(lot, options)));
 }
 
 /** Assigned lots use assignment cohorts; an unconfirmed assignment has no date evidence. */
-export function buildAssignedShareStrategyCohorts(rows: readonly PortfolioTrade[], period: RealizedPnlPeriod, options: AssignedShareStrategyOptions = {}): AssignedShareStrategyCohort[] {
+export function buildAssignedShareStrategyCohorts(rows: readonly PortfolioTrade[], period: RealizedPnlPeriod, options: AssignedShareStrategyReadOptions = {}): AssignedShareStrategyCohort[] {
   const buckets = new Map<string, { identity: ReturnType<typeof historyPeriodIdentity> | null; lots: AssignedShareStrategyLot[] }>();
   for (const trade of rows.flatMap(sourceLots)) {
     const cohortDate = trade.status === 'assigned' ? trade.assignment?.date ?? null : trade.expiration;
     const identity = isoDate(cohortDate) ? historyPeriodIdentity(cohortDate, period) : null;
     const key = identity?.periodKey ?? 'unknown';
     const bucket = buckets.get(key) ?? { identity, lots: [] };
-    bucket.lots.push(deriveAssignedShareStrategyLot(trade, options));
+    bucket.lots.push(readStrategyLot(trade, options));
     buckets.set(key, bucket);
   }
   return [...buckets.entries()].map(([key, bucket]) => ({
@@ -257,7 +271,7 @@ export function hasConfirmedAssignedHolding(rows: readonly PortfolioTrade[], opt
 }
 
 /** Rebuild contract rows after per-lot strategy-year grouping. */
-export function buildAssignedShareStrategyGroups(rows: readonly PortfolioTrade[], mode: HistoryGroupMode, options: AssignedShareStrategyOptions = {}) {
+export function buildAssignedShareStrategyGroups(rows: readonly PortfolioTrade[], mode: HistoryGroupMode, options: AssignedShareStrategyReadOptions = {}) {
   const buckets = new Map<string, { label: string; lots: PortfolioTrade[] }>();
   for (const lot of rows.flatMap(sourceLots)) {
     const groupDate = mode === 'year' && lot.status === 'assigned' ? lot.assignment?.date ?? null : lot.expiration;

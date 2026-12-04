@@ -7,6 +7,7 @@ import {
   deriveAssignedShareStrategyLot,
   deriveAssignedShareStrategyRow,
   hasConfirmedAssignedHolding,
+  prepareAssignedShareStrategy,
 } from '../src/lib/portfolioHistoryStrategy.ts';
 
 const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
@@ -98,4 +99,33 @@ test('legacy assigned records are unallocated, while complete liquidations and z
   const sameDay = assigned({ id: 'same-day', date: '2026-08-31', events: [{ kind: 'sale', date: '2026-08-31', shares: 200, price: 50, fees: 0 }] });
   const sameDayMetric = deriveAssignedShareStrategyLot(sameDay, { marketDate: '2026-12-01' });
   assert.deepEqual([sameDayMetric.daysHeld, sameDayMetric.ay], [0, null]);
+});
+
+test('prepared marked values match direct derivation across rows, groupings, cohorts, and valuation changes', () => {
+  const marked = assigned();
+  const partial = assigned({ id: 'partial', events: [{ kind: 'sale', date: '2026-11-25', shares: 100, price: 53, fees: 1 }] });
+  const unavailable = assigned({ id: 'unavailable', quote: null });
+  const ordinary = { ...marked, id: 'closed', assignment: undefined, status: 'closed', closeDate: '2026-10-02', closePrice: 1.1 };
+  const trades = [marked, partial, unavailable, ordinary];
+  const options = { marketDate: '2026-12-01' };
+  const beforeMark = { marketDate: '2026-11-30' };
+  const prepared = prepareAssignedShareStrategy(trades, options);
+  for (const mode of ['year', 'expiration', 'underlying', 'none']) {
+    const groups = buildAssignedShareStrategyGroups(trades, mode, prepared);
+    assert.deepEqual(groups, buildAssignedShareStrategyGroups(trades, mode, options));
+    for (const row of groups.flatMap(group => group.trades)) {
+      const expected = deriveAssignedShareStrategyRow(row, options);
+      const projected = deriveAssignedShareStrategyRow(row, prepared);
+      assert.deepEqual(projected, expected);
+      assert.strictEqual(projected.lots[0], deriveAssignedShareStrategyRow(row, prepared).lots[0]);
+    }
+  }
+  for (const period of ['month', 'quarter', 'year']) {
+    assert.deepEqual(buildAssignedShareStrategyCohorts(trades, period, prepared), buildAssignedShareStrategyCohorts(trades, period, options));
+  }
+  assert.deepEqual(buildAssignedShareStrategyAggregates(trades, prepared), buildAssignedShareStrategyAggregates(trades, options));
+  assert.equal(buildAssignedShareStrategyAggregates([marked], prepareAssignedShareStrategy([marked], beforeMark)).pnl, null);
+  const edited = assigned({ id: partial.id, events: partial.assignment.events, quote: mark(55, '2026-12-01') });
+  assert.notEqual(buildAssignedShareStrategyAggregates([edited], prepareAssignedShareStrategy([edited], options)).pnl,
+    buildAssignedShareStrategyAggregates([partial], prepared).pnl);
 });

@@ -39,18 +39,20 @@ test('explicit chart and Portfolio refresh bypass HTTP caches without fresh circ
   });
   const requests: URL[] = [];
   page.on('request', request => { if (request.url().includes('/api/')) requests.push(new URL(request.url())); });
-  await page.goto('/');
-  const charts = page.getByLabel('Refresh market charts').first();
-  await expect(charts).toBeEnabled();
-  requests.length = 0;
-  await charts.click();
-  await expect(charts).toBeEnabled();
-  const chartRequests = requests.filter(url => url.pathname === '/api/price');
-  expect(chartRequests).toHaveLength(4);
-  for (const url of chartRequests) {
-    expect(url.searchParams.get('revalidate')).toBe('1');
-    expect(url.searchParams.has('_')).toBe(true);
-    expect(url.searchParams.has('fresh')).toBe(false);
+  if ((page.viewportSize()?.width ?? 1440) >= 768) {
+    await page.goto('/');
+    const charts = page.getByLabel('Refresh market charts').first();
+    await expect(charts).toBeEnabled();
+    requests.length = 0;
+    await charts.click();
+    await expect(charts).toBeEnabled();
+    const chartRequests = requests.filter(url => url.pathname === '/api/price');
+    expect(chartRequests).toHaveLength(4);
+    for (const url of chartRequests) {
+      expect(url.searchParams.get('revalidate')).toBe('1');
+      expect(url.searchParams.has('_')).toBe(true);
+      expect(url.searchParams.has('fresh')).toBe(false);
+    }
   }
   await page.goto('/portfolio');
   const refresh = page.getByRole('button', { name: /Refresh open trades/i });
@@ -66,7 +68,7 @@ test('explicit chart and Portfolio refresh bypass HTTP caches without fresh circ
     expect(url.searchParams.has('_')).toBe(true);
     expect(url.searchParams.has('fresh')).toBe(false);
   }
-  const freshness = page.locator('#freshness-portfolio-market-marks');
+  const freshness = page.locator((page.viewportSize()?.width ?? 1440) >= 768 ? '#freshness-portfolio-market-marks' : '#freshness-portfolio-marks');
   const observed = (await freshness.innerText()).match(/Observed: (.*)/)?.[1];
   expect(observed).toBeTruthy();
   await page.clock.fastForward(61000);

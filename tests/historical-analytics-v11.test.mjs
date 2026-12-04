@@ -191,7 +191,7 @@ test('Realized chart scale uses a proportional dynamic zero and adaptive slot ge
   assert.match(page, /const scrolls = contentWidth > availableWidth \+ 1/);
   assert.match(page, /data-scroll-mode=\{scrolls \? 'contained' : 'fit'\}/);
   assert.match(page, /buildExpirationPeriodRealizedPnl\(trades, period\)/);
-  assert.match(page, /buildAssignedShareStrategyCohorts\(trades, period\)/);
+  assert.match(page, /buildAssignedShareStrategyCohorts\(trades, period, preparedStrategy\)/);
   assert.match(page, /data-chart-metric=\{metric\}/);
   assert.match(page, /Realized history metric/);
   assert.match(page, /Blended Capture/);

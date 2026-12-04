@@ -14,17 +14,15 @@ test('refresh diagnostics, flat Watchlist, and Portfolio Last fallback responsiv
   });
   await page.goto('/portfolio');
   await page.getByRole('button', { name: /Refresh open trades/i }).click();
-  const details = page.locator('details').filter({ hasText: /current quotes/ });
-  await expect(details.locator('summary')).toContainText('1 stale Last fallback');
-  await details.locator('summary').click();
-  await expect(details).toContainText('Stale Last fallback $5.00');
-  await expect(details).toContainText('integrity-rejected quote');
+  const details = page.getByRole('status').filter({ hasText: /current quotes/ });
+  await expect(details).toContainText('1 stale Last fallback');
+  await expect(details).toHaveAttribute('title', /Stale Last fallback; valuation only/);
   await expect(page.getByText('Refresh failed', { exact: true })).toHaveCount(0);
   await expect(page.locator('body')).toContainText('$600');
   await page.screenshot({ path: info.outputPath('portfolio-last-fallback.png'), fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 
-  await page.goto('/watchlist');
+  await page.getByRole('link', { name: 'Watchlist', exact: true }).filter({ visible: true }).first().click();
   await expect(page.getByText(/^3 saved(?: contracts)?$/)).toBeVisible();
   await page.getByLabel('Group watchlist by', { exact: true }).selectOption('none');
   await expect(page.locator('.watchlist-group-header')).toHaveCount(0);
@@ -42,8 +40,8 @@ test('refresh diagnostics, flat Watchlist, and Portfolio Last fallback responsiv
   await page.screenshot({ path: info.outputPath('watchlist-none.png'), fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 
-  await page.goto('/');
-  await page.getByPlaceholder(/Filter \/ Search by Ticker/i).fill('LABU');
+  await page.getByRole('link', { name: 'Scanner', exact: true }).filter({ visible: true }).first().click();
+  await page.getByRole('textbox', { name: 'Ticker symbol' }).fill('LABU');
   api.delays.set('options', 700);
   api.failuresRemaining.set('options', 5);
   const filters = page.getByRole('button', { name: /^Filters/ });
@@ -58,13 +56,16 @@ test('refresh diagnostics, flat Watchlist, and Portfolio Last fallback responsiv
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
   await page.getByLabel('Show liquidity refresh issue details', { exact: true }).last().click();
   if (page.viewportSize()?.width === 390) {
-    await page.evaluate(() => localStorage.setItem('put_scanner_text_size', 'large'));
-    await page.goto('/portfolio');
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.getByRole('link', { name: 'Portfolio', exact: true }).filter({ visible: true }).first().click();
+    await page.getByRole('button', { name: 'Text size: Small', exact: true }).click();
+    await page.getByRole('button', { name: 'Text size: Medium', exact: true }).click();
+    await expect(page.locator('html')).toHaveAttribute('data-text-size', 'large');
     api.failuresRemaining.set('options', 0);
     api.delays.set('options', 0);
     await page.getByRole('button', { name: /Refresh open trades/i }).click();
-    await expect(details.locator('summary')).toContainText('1 stale Last fallback');
-    await details.locator('summary').click();
+    await expect(details).toContainText('1 stale Last fallback');
+    await expect(details).toHaveAttribute('title', /Stale Last fallback; valuation only/);
     await page.screenshot({ path: info.outputPath('portfolio-last-fallback-large.png'), fullPage: true });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
   }

@@ -4,6 +4,7 @@ const systemChrome = process.platform === 'win32'
   ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
   : undefined;
 const visualCapture = ['before', 'after', 'baseline', 'final'].includes(process.env.UI_OVERHAUL_CAPTURE || '');
+const previewDirectory = process.env.PLAYWRIGHT_PREVIEW_DIR;
 const visualBuildCommand = process.platform === 'win32'
   ? 'set VITE_UI_VISUAL_FIXTURES=true&& set VITE_SUPABASE_URL=https://visual-fixture.supabase.co&& set VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_visual_fixture&& npm run build && npm run preview -- --host 127.0.0.1 --port 4317'
   : 'VITE_UI_VISUAL_FIXTURES=true VITE_SUPABASE_URL=https://visual-fixture.supabase.co VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_visual_fixture npm run build && npm run preview -- --host 127.0.0.1 --port 4317';
@@ -39,7 +40,9 @@ export default defineConfig({
   webServer: {
     command: visualCapture
       ? visualBuildCommand
-      : 'npm run dev -- --host 127.0.0.1 --port 4317',
+      : previewDirectory
+        ? `npm run preview -- --host 127.0.0.1 --port 4317 --outDir "${previewDirectory}"`
+        : 'npm run dev -- --host 127.0.0.1 --port 4317',
     url: 'http://127.0.0.1:4317',
     reuseExistingServer: process.env.PLAYWRIGHT_REUSE_SERVER === 'true',
     timeout: 120_000,

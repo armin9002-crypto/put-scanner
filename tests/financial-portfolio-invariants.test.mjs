@@ -5,7 +5,7 @@ import * as h from '../src/lib/portfolioHistoryAnalytics.ts';
 import { getPortfolioTotals } from '../src/lib/portfolioAnalytics.ts';
 import { buildOpenContractPositions, buildHistoricalContractPositions } from '../src/lib/portfolioContractPositions.ts';
 import { resolveExpiredTradeWithClose } from '../src/lib/portfolioExpirationArchive.ts';
-import { canonicalHistoricalRealizedPnl } from '../src/lib/portfolioRealizedEconomics.ts';
+import { canonicalHistoricalDaysHeld, canonicalHistoricalRealizedDate, canonicalHistoricalRealizedPnl } from '../src/lib/portfolioRealizedEconomics.ts';
 
 const NOW = new Date('2026-09-01T16:00:00Z');
 const quote = (overrides = {}) => ({ underlyingPrice: 53.25, optionBid: 0.321234567, optionAsk: 0.456789123, optionLast: 0.4, delta: -0.287654321, iv: 61.234567, refreshedAt: NOW.toISOString(), availabilityStatus: 'live', ...overrides });
@@ -92,6 +92,23 @@ test('assignment participates only with known durable realized option economics'
   const supplied = { ...assigned, realizedPnl: -12.345678901 };
   near(h.historyRealizedPnl(supplied), supplied.realizedPnl);
   near(h.historyRealizedIrr(supplied), supplied.realizedPnl / (50.125 * 300) * 365 / 10);
+});
+
+test('canonical holding days preserve lifecycle dates and strict date-only validation', () => {
+  const closed = trade({ status: 'closed', soldDate: '2024-02-28', closeDate: '2024-03-01' });
+  assert.equal(canonicalHistoricalDaysHeld(closed), 2);
+  assert.equal(canonicalHistoricalDaysHeld({ ...closed, closeDate: closed.soldDate }), 0);
+  assert.equal(canonicalHistoricalDaysHeld({ ...closed, closeDate: '2024-02-27' }), null);
+  assert.equal(canonicalHistoricalDaysHeld({ ...closed, closeDate: '2024-03-10' }), 11);
+  assert.equal(canonicalHistoricalDaysHeld({ ...closed, status: 'open' }), null);
+  assert.equal(canonicalHistoricalDaysHeld({ ...closed, status: 'expired_price_pending', expiration: '2024-03-06' }), 7);
+  for (const closeDate of ['0099-12-31', '2023-02-29', '2024-02-30', '2024-03-01T00:00:00Z', '2024-3-01']) {
+    assert.equal(canonicalHistoricalRealizedDate({ ...closed, closeDate }), null, closeDate);
+    assert.equal(canonicalHistoricalDaysHeld({ ...closed, closeDate }), null, closeDate);
+  }
+  const assigned = { ...closed, status: 'assigned', assignment: { date: '2024-02-29' } };
+  assert.equal(canonicalHistoricalRealizedDate(assigned), null);
+  assert.equal(canonicalHistoricalDaysHeld(assigned), 1);
 });
 
 test('L lot weights survive grouping, distinct entry dates, missing Greeks and alternate History groups', t => {

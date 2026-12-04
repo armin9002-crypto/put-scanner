@@ -151,6 +151,42 @@ test('failed chain remains associated with its key so callers can retain prior s
   assert.equal(result.failedKeys.has('QQQ|2'), true);
 });
 
+test('option refresh starts only chains that fit beside the pending price provider batches', async () => {
+  const items = ['SPY', 'QQQ', 'TQQQ', 'DIA'].map(ticker => ({ ticker, expirationTimestamp: 1 }));
+  for (const [tickerCount, expected] of [[20, 2], [21, 1], [41, 0]]) {
+    const prices = Promise.withResolvers();
+    const started = [];
+    const refresh = acquireOptionChains(items, {
+      source: 'test:price-overlap',
+      pendingPrices: { result: prices.promise, tickerCount },
+      fetchChain: async ticker => { started.push(ticker); return ticker; },
+    });
+    await delay(0);
+    assert.deepEqual(started, items.slice(0, expected).map(item => item.ticker));
+    prices.resolve();
+    const result = await refresh;
+    assert.deepEqual([...result.byKey.values()], items.map(item => item.ticker));
+    assert.ok(result.maxObservedConcurrency <= 3);
+  }
+});
+
+test('canceling the refresh prevents chains waiting on prices from starting', async () => {
+  const signal = new AbortController();
+  const prices = Promise.withResolvers();
+  const started = [];
+  const refresh = acquireOptionChains(['SPY', 'QQQ', 'TQQQ'].map(ticker => ({ ticker, expirationTimestamp: 1 })), {
+    source: 'test:cancel-price-overlap',
+    signal: signal.signal,
+    pendingPrices: { result: prices.promise, tickerCount: 21 },
+    fetchChain: async ticker => { started.push(ticker); return ticker; },
+  });
+  signal.abort();
+  prices.reject(signal.signal.reason);
+  const result = await refresh;
+  assert.deepEqual(started, ['SPY']);
+  assert.deepEqual([...result.failedKeys], ['QQQ|1', 'TQQQ|1']);
+});
+
 test('Portfolio 20-position refresh shares 6 chains and applies each result by canonical key', async () => {
   const items = Array.from({ length: 20 }, (_, index) => ({
     ticker: `ETF${index % 6}`,
